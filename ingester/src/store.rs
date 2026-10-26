@@ -1,0 +1,353 @@
+//! Transactional per-feed application, using v4 for every stored IP range.
+#[path = "recover.rs"]
+mod recovery;
+pub use recovery::recover;
+mod files;
+mod ledger;
+mod sdk;
+mod source;
+mod windows;
+mod workflow;
+use crate::{
+    catalog::{ProcessorStep, Source},
+    fetch::Receipt,
+    layout::Root,
+    parse::{Counts, Parser},
+};
+use iprange_livedb::*;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    io::{self, BufReader, Write},
+    path::{Path, PathBuf},
+};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Identity {
+    feed: String,
+    stamp: u32,
+    hash: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Intent {
+    id: Identity,
+    receipt: Receipt,
+    processors: Vec<String>,
+    history: Vec<u64>,
+    parent: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeedState {
+    pub receipt: Receipt,
+    pub counts: Counts,
+    pub entries: u64,
+    pub addresses: u64,
+    pub added: u64,
+    pub removed: u64,
+    pub history: Vec<u64>,
+    pub parent: Option<String>,
+}
+#[derive(Serialize, Deserialize)]
+struct Journal {
+    id: Identity,
+    state: FeedState,
+    appends: Vec<ledger::Append>,
+}
+struct Paths {
+    feed: FeedName,
+    dir: PathBuf,
+    apply: PathBuf,
+    current: PathBuf,
+    first: PathBuf,
+    recent: PathBuf,
+    central: PathBuf,
+    inbox: PathBuf,
+}
+impl Paths {
+    fn new(root: &Root, feed: FeedName) -> io::Result<Self> {
+        let state = files::dir(root.path(), "state")?;
+        let feeds = files::dir(&state, "feeds")?;
+        let dir = files::dir(&feeds, feed.as_str())?;
+        let apply = files::dir(&dir, "apply")?;
+        let central = files::dir(&state, "central")?.join("ipv4.v4");
+        Ok(Self {
+            feed,
+            current: dir.join("current.ipv4.v4"),
+            first: dir.join("first_seen.ipv4.v4"),
+            recent: dir.join("recent_removed.ipv4.v4"),
+            inbox: root.path().join("spool/inbox").join(feed.as_str()),
+            dir,
+            apply,
+            central,
+        })
+    }
+}
+pub fn state(root: &Root, feed: FeedName) -> io::Result<Option<FeedState>> {
+    let path = root
+        .path()
+        .join("state/feeds")
+        .join(feed.as_str())
+        .join("feed.json");
+    if path.try_exists()? {
+        files::read_json(&path).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+pub fn validate_source(source: &Source) -> io::Result<()> {
+    if source.ipv.as_deref() != Some("ipv4") {
+        return Err(io::Error::other("M1 requires an IPv4 source"));
+    }
+    crate::extract::Pipeline::new(&source.processor)?;
+    for &minutes in &source.history {
+        if minutes == 0
+            || minutes % 1440 != 0
+            || minutes.checked_mul(60).is_none_or(|s| s > u32::MAX as u64)
+        {
+            return Err(io::Error::other(
+                "M1 history windows require positive whole days within timestamp range",
+            ));
+        }
+    }
+    Ok(())
+}
+/// Apply a previously accepted body. Recovery uses the persisted intent thereafter.
+pub fn apply(
+    root: &mut Root,
+    feed: FeedName,
+    source: &Source,
+    diagnostics: &mut impl Write,
+) -> io::Result<FeedState> {
+    validate_source(source)?;
+    if state(root, feed)?.is_some_and(|s| s.parent.is_some()) {
+        return Err(io::Error::other("source name belongs to a derived feed"));
+    }
+    let paths = Paths::new(root, feed)?;
+    if paths.apply.join("done.json").try_exists()? {
+        cleanup(&paths)?;
+        return state(root, feed)?.ok_or_else(|| io::Error::other("completed feed state missing"));
+    }
+    let intent_path = paths.apply.join("intent.json");
+    let intent = if intent_path.try_exists()? {
+        files::read_json(&intent_path)?
+    } else {
+        let receipt: Receipt = files::read_json(&paths.inbox.join("receipt.json"))?;
+        if state(root, feed)?.is_some_and(|s| s.receipt.stamp >= receipt.stamp) {
+            return Err(io::Error::other("inbox does not advance applied feed"));
+        }
+        let intent = Intent {
+            id: Identity {
+                feed: feed.as_str().into(),
+                stamp: receipt.stamp,
+                hash: receipt.hash.clone(),
+            },
+            receipt,
+            processors: source.processor.iter().map(|s| s.name.clone()).collect(),
+            history: source.history.clone(),
+            parent: None,
+        };
+        files::json(&intent_path, &intent)?;
+        intent
+    };
+    apply_intent(root, &paths, &intent, diagnostics)
+}
+fn apply_intent(
+    root: &mut Root,
+    paths: &Paths,
+    intent: &Intent,
+    diagnostics: &mut impl Write,
+) -> io::Result<FeedState> {
+    if intent.id.feed != paths.feed.as_str() {
+        return Err(io::Error::other("apply intent belongs to another feed"));
+    }
+    let bytes = serde_json::to_vec(&intent.id).map_err(io::Error::other)?;
+    sdk::recover_publication(&paths.current)?;
+    let current_matches = if paths.current.try_exists()? {
+        let r = sdk::check(ImmutableReader::open(&paths.current))?;
+        decode_identity(sdk::check(r.metadata_json())?)?.as_ref() == Some(&intent.id)
+    } else {
+        false
+    };
+    if !current_matches {
+        if intent.parent.is_some() {
+            windows::publish(root, paths, intent, &bytes)?;
+        } else {
+            let body = paths.inbox.join("body");
+            if ledger::digest(&body)?.1 != intent.receipt.hash {
+                return Err(io::Error::other("inbox body checksum mismatch"));
+            }
+            let steps = intent
+                .processors
+                .iter()
+                .map(|name| ProcessorStep {
+                    name: name.clone(),
+                    args: BTreeMap::new(),
+                })
+                .collect::<Vec<_>>();
+            let parser = Parser::new(
+                BufReader::new(File::open(body)?),
+                &steps,
+                paths.feed,
+                diagnostics,
+            )?;
+            let mut source = source::Parsed::new(parser, paths.apply.join("parse.json"));
+            source::publish(&paths.current, paths.feed, &bytes, &mut source)?;
+        }
+    }
+    checkpoint("current");
+    let current = sdk::check(ImmutableReader::open(&paths.current))?;
+    let journal = workflow::first_seen(paths, intent, &current, &bytes)?;
+    checkpoint("first_seen");
+    for append in &journal.appends {
+        ledger::apply(&paths.dir, &paths.apply, append)?;
+    }
+    checkpoint("ledgers");
+    if intent.parent.is_none() {
+        if let Some(&minutes) = intent.history.iter().max() {
+            workflow::recent(paths, intent, minutes, &bytes)?;
+        }
+    }
+    checkpoint("recent");
+    workflow::central(paths, intent, &current)?;
+    drop(current);
+    checkpoint("central");
+    files::json(&paths.dir.join("feed.json"), &journal.state)?;
+    checkpoint("feed_state");
+    if intent.parent.is_none() {
+        let cache = files::dir(&files::dir(root.path(), "spool")?, "cache")?;
+        let cache = files::dir(&cache, paths.feed.as_str())?;
+        let tmp = cache.join("body.pending");
+        let mut out = File::create(&tmp)?;
+        io::copy(&mut File::open(paths.inbox.join("body"))?, &mut out)?;
+        out.sync_all()?;
+        drop(out);
+        fs::rename(tmp, cache.join("body"))?;
+        crate::layout::sync_dir(&cache)?;
+    }
+    files::json(&paths.apply.join("done.json"), &intent.id)?;
+    checkpoint("done");
+    cleanup(paths)?;
+    Ok(journal.state)
+}
+fn decode_identity(bytes: Option<Vec<u8>>) -> io::Result<Option<Identity>> {
+    bytes
+        .map(|b| serde_json::from_slice(&b).map_err(io::Error::other))
+        .transpose()
+}
+fn cleanup(paths: &Paths) -> io::Result<()> {
+    let id: Identity = files::read_json(&paths.apply.join("done.json"))?;
+    let state: FeedState = files::read_json(&paths.dir.join("feed.json"))?;
+    if id.feed != paths.feed.as_str()
+        || id.stamp != state.receipt.stamp
+        || id.hash != state.receipt.hash
+    {
+        return Err(io::Error::other("cleanup identity mismatch"));
+    }
+    if paths.inbox.try_exists()? {
+        if paths.inbox.join("receipt.json").try_exists()? {
+            let receipt: Receipt = files::read_json(&paths.inbox.join("receipt.json"))?;
+            if receipt != state.receipt {
+                return Err(io::Error::other("pending inbox changed during cleanup"));
+            }
+            files::remove(&paths.inbox.join("body"))?;
+            checkpoint("cleanup.body");
+            files::remove(&paths.inbox.join("receipt.json"))?;
+            checkpoint("cleanup.receipt");
+        } else if fs::read_dir(&paths.inbox)?.next().is_some() {
+            return Err(io::Error::other("unowned inbox contents during cleanup"));
+        }
+        fs::remove_dir(&paths.inbox)?;
+        crate::layout::sync_dir(paths.inbox.parent().expect("inbox parent"))?;
+    }
+    for name in [
+        "parse.json",
+        "journal.json",
+        "retention.rows",
+        "history.rows",
+        "changesets.rows",
+        "history.csv.batch",
+        "changesets.csv.batch",
+        "retention.csv.batch",
+        "removals.ipv4.v4",
+        "removals.ipv4.v4.readers",
+        "removals.ipv4.creation.json",
+        "parse.pending",
+        "journal.pending",
+        "retention.pending",
+        "history.pending",
+        "changesets.pending",
+        "removals.ipv4.creation.pending",
+        "intent.pending",
+        "done.pending",
+        "intent.json",
+    ] {
+        files::remove(&paths.apply.join(name))?;
+    }
+    files::remove(&paths.apply.join("done.json"))?;
+    fs::remove_dir(&paths.apply)?;
+    crate::layout::sync_dir(&paths.dir)
+}
+fn checkpoint(point: &str) {
+    #[cfg(test)]
+    if std::env::var("INGESTER_TEST_CRASH_AT").as_deref() == Ok(point) {
+        std::process::exit(86);
+    }
+    let _ = point;
+}
+#[cfg(test)]
+mod tests;
+
+pub fn update_windows(
+    root: &mut Root,
+    parent: FeedName,
+    diagnostics: &mut impl Write,
+) -> io::Result<()> {
+    windows::build(root, parent, diagnostics)
+}
+fn names(path: &Path) -> io::Result<Vec<FeedName>> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            return Err(io::Error::other(
+                "unexpected non-directory in feed namespace",
+            ));
+        }
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| io::Error::other("non-UTF8 feed directory"))?;
+        names.push(FeedName::new(&name).map_err(io::Error::other)?);
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// Reserve generated identities before any parent or derived state changes.
+pub fn validate_namespace(catalog: &crate::catalog::Catalog) -> io::Result<()> {
+    let mut owners = BTreeMap::new();
+    for (parent, source) in &catalog.sources {
+        for &minutes in &source.history {
+            if minutes == 0 || minutes % 1440 != 0 {
+                continue;
+            }
+            let name = format!("{}_{}d", parent.as_str(), minutes / 1440);
+            let feed = FeedName::new(&name).map_err(io::Error::other)?;
+            if catalog.sources.contains_key(&feed) || catalog.merges.contains_key(&feed) {
+                return Err(io::Error::other(
+                    "configured feed collides with a generated window",
+                ));
+            }
+            if owners
+                .insert(feed, *parent)
+                .is_some_and(|old| old != *parent)
+            {
+                return Err(io::Error::other(
+                    "generated windows have conflicting parents",
+                ));
+            }
+        }
+    }
+    Ok(())
+}

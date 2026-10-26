@@ -260,3 +260,15 @@ Public end-user methodology page:
 - `pkg/iprange` stays standalone and must not import other project packages.
 
 Project SOW status: initialized
+
+### Experimental Rust ingester
+
+- `ingester/` is a separate Rust crate, supporting catalog checking, single-feed ingestion and recovery.
+- Read `ingester/README.md` and `.agents/sow/specs/ingester.md`; SOW-0128 controls M1.
+- Run Cargo from `ingester/` to reuse the sibling SDK target via its local configuration.
+- `cargo test --locked --offline` validates the ingester; no Go daemon/service changes are needed.
+- Runtime configuration and historical data must remain outside checker inputs.
+
+- Ingester fetch/accept library uses a retained root lock and streams HTTP bodies into a durable inbox pair. CLI supports check-catalog, ingest-once, and recover. Never pass a legacy history/deployment root to the Root API; recovery owns pending inboxes and journals.
+
+- Run subprocess-crash tests sequentially with other Cargo builds: rebuilding the same target can replace the executable while the running harness tries to respawn it. Native tests use a short task-private TMPDIR because SDK socket paths have platform length limits.

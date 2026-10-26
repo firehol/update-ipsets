@@ -339,3 +339,26 @@ description: "Test commands, fixtures, and validation patterns for update-ipsets
   allocation-count assertion under the `race` build tag when needed (from
   SOW-0117).
 - Release/security changes: include explicit secret/path scans and document what was checked.
+
+## Experimental Rust ingester
+
+From `ingester/`, use `nice -n 19 cargo test --locked --offline` and
+`nice -n 19 cargo clippy --locked --offline --all-targets -- -D warnings`.
+Run bounded jobs under the host's transient-unit procedure. The catalog
+checker tests use public catalog files and private temporary fixtures; no
+Go service installation or runtime configuration access is needed.
+Tests include the real catalog, mixed source/merge fragments, scalar
+argument spelling, and closed output pipes.
+
+- Rust fetch tests use bounded loopback servers and task-owned temporary roots.
+  Injected returned errors exercise publication error paths; do not report
+  these as process-crash/restart tests. Native Linux directory fsync evidence
+  does not establish equivalent durability on other platforms.
+- Crash replay comparisons must include logical first-seen values, retained
+  removals, central membership and application metadata, not only immutable
+  current sets and CSVs. Exclude SDK generations that legitimate replay advances.
+- Never rebuild the shared Cargo target while subprocess crash tests respawn
+  their executable. Run those tests sequentially with builds and lint checks.
+- Explicit ignored tests cover downloaded-body C parity and resource-growth
+  measurements; run them separately when claiming M1 acceptance. Reclamation
+  measurements must report observed growth, not assume a size plateau.

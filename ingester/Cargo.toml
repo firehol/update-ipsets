@@ -1,0 +1,17 @@
+[package]
+name = "update-ipsets-ingester"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.89"
+license = "GPL-2.0-or-later"
+publish = false
+
+[dependencies]
+iprange-livedb = { path = "../../iprange/v4/rust/iprange-livedb" }
+iprange-text = { path = "../../iprange/v4/rust/iprange-text" }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde-saphyr = { version = "=2.0.0", default-features = false, features = ["deserialize"] }
+ureq = { version = "=3.4.2", default-features = false, features = ["rustls", "gzip"] }
+httpdate = "=1.0.3"
+sha2 = "=0.10.9"
+serde_json = "=1.0.151"

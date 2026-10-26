@@ -153,3 +153,5 @@ operational contract.
 `architecture-posture.md` is the explicit exception: it records internal
 implementation posture and code-quality guardrails for future agents. It is not
 a public API or product behavior contract.
+
+- [ingester.md](ingester.md) — experimental Rust catalog checking, single-feed ingestion, storage and recovery tracked by SOW-0128.

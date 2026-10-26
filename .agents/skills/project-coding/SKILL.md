@@ -357,3 +357,21 @@ description: "Go, React, config, and repo conventions for update-ipsets. MUST be
   surface. It must render from local metric snapshots through the bounded
   web scrape wrapper; do not mount raw OTel/Prometheus SDK handlers directly on
   the web mux (from SOW-0117 regression and SOW-0121).
+
+## Experimental Rust ingester
+
+- `ingester/` is an independent crate with path dependencies on sibling iprange.
+  Follow SOW-0128 and `specs/ingester.md` under the SOW directory.
+- Run Cargo from `ingester/`; its local configuration shares the SDK target.
+- Catalog files can contain either top-level section in either directory.
+  Avoid untagged String enums for processor arguments: scalar inference loses
+  lexical values such as `01` and `1e3`; preserve YAML scalar spelling.
+- Keep diagnostics free of raw configuration values and ignore output write
+  failures. Do not use panicking stdout/stderr macros.
+- SDK Result success is not enough: inspect publication/commit durability and
+  checked close outcomes. Recovered matching application metadata needs a
+  confirmed metadata-only commit before replay skips its mutation.
+- Use offline live-transition recovery only for interrupted initial creation;
+  ordinary established-writer reopen owns recovery of an uncommitted tail.
+- Numeric append replay requires exact batch hashes and original offsets;
+  last-timestamp checks cannot establish complete multirow retention writes.

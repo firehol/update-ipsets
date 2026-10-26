@@ -1,0 +1,2 @@
+[build]
+target-dir = "../../iprange/v4/rust/target"

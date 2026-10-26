@@ -1,0 +1,310 @@
+//! Bounded HTTP downloads, accepted as a durable body/receipt pair.
+use crate::layout::{sync_dir, Root};
+use iprange_livedb::FeedName;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    fmt,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+pub const MAX_BODY_BYTES: u64 = 100 * 1024 * 1024;
+const TIMEOUT: Duration = Duration::from_secs(300);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Receipt {
+    pub hash: String,
+    pub stamp: u32,
+    pub fetched_at: u64,
+    /// Upstream validator, independent of the strictly increasing stamp.
+    pub last_modified: Option<u64>,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Accepted {
+        inbox: PathBuf,
+        receipt: Receipt,
+    },
+    Unchanged,
+    /// Retry after this Unix second; never block unrelated feeds waiting.
+    ClockDeferred {
+        previous_stamp: u32,
+    },
+}
+#[derive(Debug)]
+pub enum Error {
+    PendingInbox,
+    StaleStaging,
+    InvalidUrl,
+    Http(u16),
+    Transport,
+    UnexpectedNotModified,
+    TooLarge,
+    Timeout,
+    InvalidClock,
+    Io(io::Error),
+    /// Rename happened; recovery must inspect the inbox before any retry.
+    PublicationUncertain(io::Error),
+}
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Http(status) => write!(f, "HTTP status {status}"),
+            Self::Io(_) => f.write_str("download staging I/O failed"),
+            Self::PublicationUncertain(_) => {
+                f.write_str("inbox published with uncertain durability; recovery required")
+            }
+            other => write!(f, "{other:?}"),
+        }
+    }
+}
+impl std::error::Error for Error {}
+impl From<io::Error> for Error {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+pub struct Fetcher {
+    agent: ureq::Agent,
+    max_bytes: u64,
+    timeout: Duration,
+}
+impl Default for Fetcher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl Fetcher {
+    pub fn new() -> Self {
+        Self::with_limits(MAX_BODY_BYTES, TIMEOUT)
+    }
+    fn with_limits(max_bytes: u64, timeout: Duration) -> Self {
+        let config = ureq::Agent::config_builder()
+            .timeout_global(Some(timeout))
+            .max_redirects(10)
+            .http_status_as_error(false)
+            .build();
+        Self {
+            agent: config.into(),
+            max_bytes,
+            timeout,
+        }
+    }
+    /// The previous receipt must describe the last successfully applied update.
+    /// Root ownership prevents concurrent acceptance/recovery in this namespace.
+    pub fn fetch(
+        &self,
+        root: &mut Root,
+        feed: FeedName,
+        url: &str,
+        previous: Option<&Receipt>,
+    ) -> Result<Outcome, Error> {
+        self.fetch_inner(root, feed, url, previous, unix_now, |_| Ok(()))
+    }
+    fn fetch_inner(
+        &self,
+        root: &mut Root,
+        feed: FeedName,
+        url: &str,
+        previous: Option<&Receipt>,
+        mut now: impl FnMut() -> Result<u64, Error>,
+        mut checkpoint: impl FnMut(Point) -> io::Result<()>,
+    ) -> Result<Outcome, Error> {
+        let uri: ureq::http::Uri = url.parse().map_err(|_| Error::InvalidUrl)?;
+        if !matches!(uri.scheme_str(), Some("http" | "https")) || uri.host().is_none() {
+            return Err(Error::InvalidUrl);
+        }
+        let inbox = root.path().join("spool/inbox").join(feed.as_str());
+        if exists(&inbox)? {
+            return Err(Error::PendingInbox);
+        }
+        let staging_path = root.path().join("spool/fetch").join(feed.as_str());
+        if exists(&staging_path)? {
+            return Err(Error::StaleStaging);
+        }
+        let fetched_at = now()?;
+        if let Some(prev) = previous {
+            if fetched_at <= u64::from(prev.stamp) {
+                return Ok(Outcome::ClockDeferred {
+                    previous_stamp: prev.stamp,
+                });
+            }
+        }
+        let started = Instant::now();
+        let mut request = self
+            .agent
+            .get(url)
+            .header("User-Agent", "update-ipsets-ingester");
+        if let Some(modified) = previous.and_then(|p| p.last_modified) {
+            // httpdate panics outside its representable calendar range.
+            if modified >= 253_402_300_800 {
+                return Err(Error::InvalidClock);
+            }
+            let time = UNIX_EPOCH
+                .checked_add(Duration::from_secs(modified))
+                .ok_or(Error::InvalidClock)?;
+            request = request.header("If-Modified-Since", httpdate::fmt_http_date(time));
+        }
+        let mut response = request.call().map_err(|_| Error::Transport)?;
+        let status = response.status().as_u16();
+        if status == 304 {
+            return if previous.is_some() {
+                Ok(Outcome::Unchanged)
+            } else {
+                Err(Error::UnexpectedNotModified)
+            };
+        }
+        if !(200..300).contains(&status) {
+            return Err(Error::Http(status));
+        }
+        let last_modified = response
+            .headers()
+            .get("Last-Modified")
+            .and_then(|h| h.to_str().ok())
+            .and_then(|h| httpdate::parse_http_date(h).ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs());
+        let mut staging = Staging::create(staging_path)?;
+        let result = (|| {
+            let mut body = create_file(&staging.path.join("body"))?;
+            let mut reader = response.body_mut().as_reader();
+            let mut hash = Sha256::new();
+            let mut bytes = 0u64;
+            let mut buffer = [0; 64 * 1024];
+            loop {
+                if started.elapsed() >= self.timeout {
+                    return Err(Error::Timeout);
+                }
+                let length = reader.read(&mut buffer).map_err(|_| Error::Transport)?;
+                if length == 0 {
+                    break;
+                }
+                bytes = bytes.checked_add(length as u64).ok_or(Error::TooLarge)?;
+                if bytes > self.max_bytes {
+                    return Err(Error::TooLarge);
+                }
+                body.write_all(&buffer[..length])?;
+                hash.update(&buffer[..length]);
+            }
+            let hash = format!("{:x}", hash.finalize());
+            if previous.is_some_and(|p| p.hash == hash) {
+                return Ok(Outcome::Unchanged);
+            }
+            let clock = now()?;
+            let stamp = match select_stamp(
+                last_modified.unwrap_or(fetched_at),
+                previous.map(|p| p.stamp),
+                clock,
+            )? {
+                Some(stamp) => stamp,
+                None => {
+                    return Ok(Outcome::ClockDeferred {
+                        previous_stamp: previous.expect("only prior stamp can defer").stamp,
+                    })
+                }
+            };
+            body.sync_all()?;
+            drop(body);
+            checkpoint(Point::BodySynced)?;
+            let receipt = Receipt {
+                hash,
+                stamp,
+                fetched_at,
+                last_modified,
+            };
+            let mut record = create_file(&staging.path.join("receipt.json"))?;
+            serde_json::to_writer(&mut record, &receipt).map_err(io::Error::other)?;
+            record.write_all(b"\n")?;
+            record.sync_all()?;
+            drop(record);
+            checkpoint(Point::ReceiptSynced)?;
+            sync_dir(&staging.path)?;
+            checkpoint(Point::DirectorySynced)?;
+            // Under the retained root lock, no cooperating writer can occupy inbox.
+            if exists(&inbox)? {
+                return Err(Error::PendingInbox);
+            }
+            fs::rename(&staging.path, &inbox)?;
+            staging.published = true;
+            checkpoint(Point::Renamed).map_err(Error::PublicationUncertain)?;
+            sync_dir(inbox.parent().expect("inbox parent")).map_err(Error::PublicationUncertain)?;
+            sync_dir(staging.path.parent().expect("staging parent"))
+                .map_err(Error::PublicationUncertain)?;
+            checkpoint(Point::ParentsSynced).map_err(Error::PublicationUncertain)?;
+            Ok(Outcome::Accepted { inbox, receipt })
+        })();
+        if !staging.published {
+            staging.cleanup()?;
+        }
+        result
+    }
+}
+fn exists(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+fn create_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new().write(true).create_new(true).open(path)
+}
+fn unix_now() -> Result<u64, Error> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .map_err(|_| Error::InvalidClock)
+}
+fn select_stamp(source: u64, previous: Option<u32>, now: u64) -> Result<Option<u32>, Error> {
+    if previous.is_some_and(|p| u64::from(p) >= now) {
+        return Ok(None);
+    }
+    let lower = previous.map_or(0, |p| u64::from(p) + 1);
+    u32::try_from(source.min(now).max(lower))
+        .map(Some)
+        .map_err(|_| Error::InvalidClock)
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Point {
+    BodySynced,
+    ReceiptSynced,
+    DirectorySynced,
+    Renamed,
+    ParentsSynced,
+}
+struct Staging {
+    path: PathBuf,
+    published: bool,
+}
+impl Staging {
+    fn create(path: PathBuf) -> Result<Self, Error> {
+        fs::create_dir(&path).map_err(|e| {
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                Error::StaleStaging
+            } else {
+                Error::Io(e)
+            }
+        })?;
+        Ok(Self {
+            path,
+            published: false,
+        })
+    }
+    fn cleanup(&self) -> io::Result<()> {
+        for name in ["body", "receipt.json"] {
+            match fs::remove_file(self.path.join(name)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        fs::remove_dir(&self.path)?;
+        sync_dir(self.path.parent().expect("staging parent"))
+    }
+}
+#[cfg(test)]
+mod tests;
