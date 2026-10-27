@@ -1,13 +1,8 @@
 #![forbid(unsafe_code)]
 use iprange_livedb::FeedName;
 use std::{env, ffi::OsString, io, path::Path, process::ExitCode};
-use update_ipsets_ingester::{
-    catalog,
-    fetch::{Fetcher, Outcome},
-    layout::Root,
-    log, store,
-};
-const USAGE: &str = "Usage: update-ipsets-ingester check-catalog --config <directory>\n       update-ipsets-ingester ingest-once --config <directory> --root <directory> --feed <name>\n       update-ipsets-ingester recover --config <directory> --root <directory>";
+use update_ipsets_ingester::{acquire, catalog, fetch::Outcome, layout::Root, log, store};
+const USAGE: &str = "Usage: update-ipsets-ingester check-catalog --config <directory>\n       update-ipsets-ingester catalog-pass --config <directory> --root <directory>\n       update-ipsets-ingester ingest-once --config <directory> --root <directory> --feed <name>\n       update-ipsets-ingester recover --config <directory> --root <directory>";
 fn main() -> ExitCode {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
     if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
@@ -16,7 +11,7 @@ fn main() -> ExitCode {
     }
     let valid = (args.len() == 3 && args[0] == "check-catalog" && args[1] == "--config")
         || (args.len() == 5
-            && args[0] == "recover"
+            && (args[0] == "recover" || args[0] == "catalog-pass")
             && args[1] == "--config"
             && args[3] == "--root")
         || (args.len() == 7
@@ -56,11 +51,7 @@ fn run(args: &[OsString]) -> Result<String, Box<dyn std::error::Error>> {
             .get(&feed)
             .ok_or("feed not found in catalog")?;
         store::validate_source(source)?;
-        let url = source
-            .url
-            .as_deref()
-            .ok_or("M1 requires a downloadable source URL")?;
-        Some((feed, source, url))
+        Some((feed, source))
     } else {
         None
     };
@@ -68,21 +59,41 @@ fn run(args: &[OsString]) -> Result<String, Box<dyn std::error::Error>> {
     let mut root = Root::open(Path::new(&args[4]))?;
     let mut diagnostics = io::stderr().lock();
     store::recover(&mut root, &catalog, &mut diagnostics)?;
-    let Some((feed, source, url)) = selected else {
+    if args[0] == "catalog-pass" {
+        let summary = update_ipsets_ingester::pass::run(
+            &mut root,
+            &catalog,
+            &mut io::stdout().lock(),
+            &mut diagnostics,
+        );
+        if summary.failed > 0 || summary.unavailable > 0 {
+            return Err(summary.to_string().into());
+        }
+        return Ok(summary.to_string());
+    }
+    let Some((feed, source)) = selected else {
         return Ok("Recovery complete".into());
     };
     let previous = store::state(&root, feed)?;
-    match Fetcher::new().fetch(&mut root, feed, url, previous.as_ref().map(|s| &s.receipt))? {
+    match acquire::Session::default().fetch(
+        &mut root,
+        &catalog,
+        feed,
+        source,
+        previous.as_ref().map(|s| &s.receipt),
+    )? {
         Outcome::Accepted { .. } => {
             let state = store::apply(&mut root, feed, source, &mut diagnostics)?;
             store::update_windows(&mut root, feed, &mut diagnostics)?;
             Ok(format!(
-                "Applied {}: stamp={}, addresses={}, added={}, removed={}",
+                "Applied {}: stamp={}, addresses={}, added={}, removed={}, filtered_zero={}, filtered_full_space={}",
                 feed.as_str(),
                 state.receipt.stamp,
                 state.addresses,
                 state.added,
-                state.removed
+                state.removed,
+                state.filtered.zero,
+                state.filtered.full_space
             ))
         }
         Outcome::Unchanged => Ok(format!("Unchanged: {}", feed.as_str())),

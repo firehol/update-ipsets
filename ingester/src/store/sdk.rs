@@ -121,6 +121,35 @@ pub(super) fn metadata(writer: &mut LiveWriter, bytes: &[u8]) -> io::Result<()> 
 }
 /// Reconcile a retained immutable reservation before opening or rebuilding.
 pub(super) fn recover_publication(path: &Path) -> io::Result<()> {
+    recover_destination(path)?;
+    let directory = path
+        .parent()
+        .ok_or_else(|| io::Error::other("publication parent missing"))?;
+    // Root ownership certifies no constructor is active in this directory.
+    check(publication::list_abandoned_publication_temps(
+        directory,
+        &cancellation(),
+        &mut |entry: &publication::AbandonedPublicationTempEntry| {
+            let result = publication::remove_abandoned_publication_temp(
+                directory,
+                entry.directory_identity,
+                entry.publication_attempt_id,
+                entry.artifact_identity,
+                entry.tuple,
+                entry.digest,
+                &cancellation(),
+            )?;
+            if result.cleanup_state != publication::CleanupState::Clean {
+                return Err(Error::CleanupConflict(
+                    "abandoned publication cleanup incomplete",
+                ));
+            }
+            Ok(publication::AbandonedPublicationTempSinkControl::Continue)
+        },
+    ))?;
+    Ok(())
+}
+fn recover_destination(path: &Path) -> io::Result<()> {
     let inspection = check(inspect_publication_residue(path, &cancellation()))?;
     match inspection.coordination {
         PublicationResidueCoordination::Absent => return Ok(()),

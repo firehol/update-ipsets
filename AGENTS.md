@@ -272,3 +272,13 @@ Project SOW status: initialized
 - Ingester fetch/accept library uses a retained root lock and streams HTTP bodies into a durable inbox pair. CLI supports check-catalog, ingest-once, and recover. Never pass a legacy history/deployment root to the Root API; recovery owns pending inboxes and journals.
 
 - Run subprocess-crash tests sequentially with other Cargo builds: rebuilding the same target can replace the executable while the running harness tries to respawn it. Native tests use a short task-private TMPDIR because SDK socket paths have platform length limits.
+
+- M2 adds production-streaming processor compatibility, static/artifact acquisition,
+  normalized output policy and `catalog-pass`; active work is SOW-0129. Provider
+  mapping imports are separate pending SOW-0130. Do not treat unavailable live bodies
+  or C whole-file rejections as successful set comparisons.
+- Artifact rsync jobs require systemd254+, the invoking user's manager and cgroup v2.
+  Preserve journal-owned staging until the launch permit is revoked and the exact
+  owned unit/cgroup is proven quiescent. `ExitType=cgroup` is required to keep the
+  runtime deadline active after the main process exits. Never clean unknown staging
+  or stop units whose transient identity/description does not match the journal.

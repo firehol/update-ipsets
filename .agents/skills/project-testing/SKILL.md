@@ -362,3 +362,41 @@ argument spelling, and closed output pipes.
 - Explicit ignored tests cover downloaded-body C parity and resource-growth
   measurements; run them separately when claiming M1 acceptance. Reclamation
   measurements must report observed growth, not assume a size plateau.
+
+### Rust ingester processor compatibility
+
+- Build `./ingester/tests/reference` from the Go module with `go build -mod=readonly`,
+  selecting a binary path in validated task-private scratch. It invokes production
+  `processor.RunStream`; do not replace it with an approximation of the Go parser.
+- From `ingester/`, set `INGESTER_PROCESSOR_ORACLE` to that binary and run
+  `cargo test --locked --offline --test processor_parity production_streaming_parity -- --ignored`.
+  This is separate from the ordinary suite; an ignored test is not parity evidence.
+- Keep extraction-byte parity separate from final C-compatible range parsing.
+  Exercise arguments, BOM/CR, lazy versus strict CSV, regex classes, duplicate
+  captures, malformed containers, hostname ordering and output byte limits.
+- Registry coverage is77 aliases across processor.go, primitives.go,
+  legacy_processors.go and regex.go. Alias presence alone is not behavioral proof.
+- Verify latest dependency pins against the live upstream registry before adding
+  or refreshing them; exact pins do not establish that a version is current.
+
+- Downloaded-body gates require a private completed/copy root in
+  `INGESTER_PARITY_ROOT`: `downloaded_extraction_parity` compares bytes;
+  `downloaded_final_set_parity` compares Go normalized ranges; the library test
+  `cached_catalog_matches_c` compares the C-compatible final-set contract.
+  Run these sequentially on one root because each acquires its exclusive lock.
+  Report absent bodies and C whole-file parse rejections separately from matches.
+- Explicit resource tests `production_resource_boundaries` and
+  `archive_materialization_boundary` exercise real byte limits; run bounded and
+  record RSS/CPU. CSV retained-record accounting includes field-vector metadata.
+
+### Artifact process recovery
+
+Run `cargo test --locked --offline supervised_ -- --ignored --test-threads=1`
+and `cargo test --locked --offline transfer_rejects -- --ignored` from `ingester/`
+when changing artifact acquisition or recovery. These tests require the invoking
+user's systemd manager and cgroup v2, and create only private transient test units.
+Cover parent crash checkpoints, late registration after permit revocation, mismatched
+unit ownership, invalid output and descendants surviving main-process exit. A main
+process exiting does not prove its cgroup is empty; keep `ExitType=cgroup` and verify
+cgroup disappearance or explicit `populated 0`. Never rebuild shared test executables
+while subprocess crash tests are running.

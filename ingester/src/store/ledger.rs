@@ -119,7 +119,7 @@ pub(super) fn digest(path: &Path) -> io::Result<(u64, String)> {
         length += n as u64;
         h.update(&b[..n]);
     }
-    Ok((length, format!("{:x}", h.finalize())))
+    Ok((length, crate::hash::hex(&h.finalize())))
 }
 pub(super) fn rows(path: &Path, text: &str) -> io::Result<()> {
     files::atomic(path, text.as_bytes())

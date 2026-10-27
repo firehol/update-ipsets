@@ -375,3 +375,15 @@ description: "Go, React, config, and repo conventions for update-ipsets. MUST be
   ordinary established-writer reopen owns recovery of an uncommitted tail.
 - Numeric append replay requires exact batch hashes and original offsets;
   last-timestamp checks cannot establish complete multirow retention writes.
+
+### Rust ingester extraction boundaries
+
+- New source updates extract documents and archives before applying the1023-byte
+  address-record bound; policy0 recovery retains its original M1 ordering.
+- Use composable bounded readers for streaming stages. Do not collect every
+  field/split of a large record when only a fixed prefix or delimiter is needed.
+- Go's production CSV LazyQuotes behavior differs from Rust csv defaults. Generic
+  regex shorthand classes, class operators and quoting also differ; preserve the
+  reference contract with oracle fixtures instead of assuming library equivalence.
+- Static and HTTP bodies share one durable acceptance implementation. Never create
+  a second timestamp, hashing or inbox-publication protocol for synthetic inputs.

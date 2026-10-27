@@ -115,3 +115,135 @@ resource bounds, not production throughput guarantees.
 Reclamation does not imply file-size stability: the SDK allocator may append
 reserve replacement pages even when data pages are reused. M1 records measured
 growth; it does not change the SDK allocator policy.
+
+## M2 normalized output policy and recovery identity
+
+New accepted source and window publications use policy version 1. After SDK
+normalization, omit exactly the singleton range `[0,0]` and the whole IPv4
+range `[0,4294967295]`. Keep broader prefixes containing zero. This includes
+rejecting a whole space formed by the union of smaller input ranges.
+`FeedState.filtered.zero` and `filtered.full_space` count omitted normalized
+ranges separately from parser errors. Persist counters before publication;
+recovery reuses them if current already carries the accepted identity.
+
+An absent policy version is the M1 version 0. Recovery finishes an old accepted
+intent using its original policy; unchanged M1 bodies are not retroactively
+rewritten or given invented timestamps. Old feed states default missing filter
+counts to zero. New intents serialize complete ordered processor names and
+argument maps. Legacy name-only intents decode to empty argument maps.
+
+Under the root lock, recovery resolves destination publication reservations
+before removing abandoned private outputs through SDK identity-checked
+maintenance APIs. Filename patterns alone are not cleanup authority.
+
+## M2 implementation in progress
+
+The catalog also retains `static`, `use`, `format`, ordinary-feed `attributes`
+and optional `artifacts/` definitions. Static entries cannot coexist with a
+URL; entries must be nonempty, trimmed and contain no CR, LF or NUL. Provider
+mapping inputs are identified by exact `asn`/`geoip` roles, not feed names.
+Their imports remain outside M2 under SOW-0130.
+
+New updates compose processor readers before address parsing. Streaming stages
+have a 500 MiB output limit; materialized input/output and individual records
+have a 64 MiB byte ceiling. These are serialized-buffer bounds, not a claim of
+64 MiB total process RSS. Document decoding and concurrent DNS carry additional
+working memory. M1 intents retain their original processing-before/after-limit
+order through the legacy recovery route. No alternate IP normalization is used.
+
+All77 Go processor aliases have implementations, with an opt-in comparison test
+against the production `processor.RunStream` path. The test helper is
+`ingester/tests/reference`; `INGESTER_PROCESSOR_ORACLE` selects its built binary.
+Fixtures cover line filters, gzip/ZIP, CSV quoting, JSON paths, XML/HTML and
+hostname stages. The test is not proof of equivalence for every malformed input.
+Explicit hostname processors preserve record order, batch256 records, and honor
+the configured worker count (default10, maximum100); resolver calls have no hard
+cancellation deadline.
+
+Static source bytes are LF-joined with a final LF. They enter the same bounded,
+hashed, timestamp-checked and fsynced inbox path as HTTP responses. Ordinary
+HTTP downloader options come from `attributes`; the supported curl-like subset
+uses the existing Go tokenization/precedence rules without invoking a shell.
+URL environment substitution does not expand variables in option strings.
+`no_if_modified_since` is enabled by any nonempty configured string, including
+`false`, matching the reference. Basic authentication overrides an explicit
+Authorization header. Error messages do not include URLs, header values or bodies.
+
+Artifact child acquisition and catalog-pass reporting are implemented below.
+M2 acceptance and live validation are still in progress; no deployment approval is implied.
+
+### Artifact child acquisition
+
+The experimental ingester supports configured `dronebl_buildzone` artifact parents.
+A pass fetches each required parent once and retains failures as failures for that pass;
+old parent bytes are not substituted after an unsuccessful fetch. Credentials come
+only from the process environment (`DRONEBL_RSYNC_PASSWORD`, then `RSYNC_PASSWORD`).
+Artifact transfer requires Linux, cgroup v2, systemd254+ and access to the invoking
+user's systemd manager. Rsync runs in an owned transient service with a300-second
+whole-cgroup runtime deadline (`ExitType=cgroup`, `KillMode=control-group`, immediate
+SIGKILL) and a catalog size bound (256 MiB default). Credentials are placed in a0600
+password file inside0700 staging; they are not passed as argv or service environment.
+
+A durable per-parent transfer journal records a random never-reused stage/unit identity
+before launch. A manager-evaluated path condition requires a durable launch permit.
+Recovery revokes/fsyncs that permit before querying systemd, verifies the exact owned
+transient unit, stops it, and proves the cgroup absent or unpopulated before removing
+owned staging. Delayed registration cannot execute after permit revocation. Recovery
+runs before ordinary inbox/state mutation. Unknown staging, ownership mismatches and
+manager/cgroup observation errors preserve evidence and stop further mutation.
+
+Successful transfer also quiesces the service before regular-file/size validation,
+fsync and parent-body replacement. Known external transfer failures and invalid output
+are unavailable only after safe cleanup; local I/O and ambiguous transfer/SDK failures
+are fatal, including when cached across sibling children. No old parent body is reused
+after a failed attempt.
+
+Buildzone records are bounded by the reference 2 MiB scanner limit. Global entries
+and selected parts are normalized by the SDK; their exclusions are subtracted by
+SDK membership algebra. Intermediate sets retain singleton zero and full space.
+The final child streams through the existing accepted-body limit and durable inbox,
+then normal application applies policy20A. Work databases are reusable derived state
+under `state/artifacts/<parent>/work`, with SDK publication recovery before reuse.
+
+`catalog-pass` traverses each configured source sequentially under the retained root
+lock, following recovery. It reports one outcome per source and aggregate totals;
+provider mapping inputs are outside scope. Missing credentials, unavailable bodies
+and clock deferrals are unavailable, never successes. Storage failures and uncertain or post-publication failures halt further mutations,
+accounting remaining in-scope sources as unavailable until recovery. Typed pre-publication
+input failures with confirmed SDK cleanup are isolated per feed instead. Any failed or unavailable source makes the command return failure, without
+rolling back earlier successful updates. The command does not ingest merges or
+implement periodic scheduling.
+
+### Rejected input and recovery (31A)
+
+Only typed deterministic input failures can enter quarantine. Raw-reader errors
+remain fatal through nested decoding stages. SDK normalization must report a
+preparation failure with clean cleanup, with a typed rejection captured by the
+source adapter; strings and generic I/O error kinds are not proof of bad input.
+
+A durable rejection marker retains the exact intent. The raw body and original
+intent are durably archived before active inbox/application cleanup. Recovery
+resumes marker-led cleanup idempotently and leaves committed current sets, live
+history, central membership and CSV ledgers unchanged. Publication uncertainty,
+checksum/identity mismatch or unexpected application residue stops recovery.
+
+Quarantine keys cover feed identity, body hash, processor arguments and policy
+version. Identical rejected input under the same processor/policy is deduplicated;
+changed bodies or processor configuration remain eligible. Unique evidence is
+retained without automatic pruning. Normal catalog-pass reporting counts isolated
+rejections as failed while continuing unrelated sources.
+
+JSON extraction has an explicit127-container nesting maximum (decision32A).
+Deeper input is rejected with a depth-limit diagnostic even if valid under Go's
+10000-level limit. Brackets inside strings do not count. Unicode repair follows
+Go's replacement behavior for invalid UTF8 and unpaired surrogate escapes.
+Blueliv fields retain Go's case-insensitive and duplicate-field/array semantics.
+Regex/XML capture matching uses replacement runes while returning original bytes;
+ordered offset translation caches validated UTF8 runs to avoid quadratic work.
+
+Quarantine also retains a sanitized `reason.json`, so repeated rejected input
+reports the original reason. Earlier quarantines lacking this optional file remain
+readable with a generic rejection reason. Pre-marker reason staging is owned by
+both successful and rejected application cleanup.
+
+Regex matching deliberately uses Unicode 16 tables from the pinned Rust regex library, rather than Go Unicode 17. Newly assigned Unicode 17 characters can therefore match differently; Unicode 17-only property names are rejected as configuration errors. The translated regex syntax tree has a nesting limit of 250, so some deeply nested Go patterns are rejected. This bound includes syntax introduced by compatibility translation; it is not a count of input parentheses.

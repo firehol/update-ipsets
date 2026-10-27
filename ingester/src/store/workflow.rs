@@ -65,6 +65,12 @@ pub(super) fn first_seen(
     let state = FeedState {
         receipt: intent.receipt.clone(),
         counts,
+        filtered: if intent.id.policy_version == 0 {
+            FilterCounts::default()
+        } else {
+            files::read_json(&paths.apply.join("filter.json"))?
+        },
+        policy_version: intent.id.policy_version,
         entries: report.input_normalized_interval_count,
         addresses: report.after_addresses.lo(),
         added: report.added_addresses.lo(),

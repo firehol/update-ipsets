@@ -5,14 +5,14 @@ use std::{
     io::{self, Write},
     path::Path,
 };
-pub(super) fn read_json<T: DeserializeOwned>(path: &Path) -> io::Result<T> {
+pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> io::Result<T> {
     serde_json::from_reader(File::open(path)?).map_err(io::Error::other)
 }
-pub(super) fn json(path: &Path, value: &impl Serialize) -> io::Result<()> {
+pub(crate) fn json(path: &Path, value: &impl Serialize) -> io::Result<()> {
     let bytes = serde_json::to_vec(value).map_err(io::Error::other)?;
     atomic(path, &bytes)
 }
-pub(super) fn atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension("pending");
     let mut file = OpenOptions::new()
         .create(true)
@@ -31,10 +31,10 @@ pub(super) fn atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
             .ok_or_else(|| io::Error::other("missing parent"))?,
     )
 }
-pub(super) fn dir(parent: &Path, name: &str) -> io::Result<std::path::PathBuf> {
+pub(crate) fn dir(parent: &Path, name: &str) -> io::Result<std::path::PathBuf> {
     crate::layout::directory(parent, name)
 }
-pub(super) fn remove(path: &Path) -> io::Result<()> {
+pub(crate) fn remove(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
         Ok(()) => sync_dir(
             path.parent()

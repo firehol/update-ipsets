@@ -2,8 +2,11 @@
 #[path = "recover.rs"]
 mod recovery;
 pub use recovery::recover;
-mod files;
+pub(crate) mod artifact;
+pub(crate) mod files;
 mod ledger;
+mod rejection;
+pub use rejection::is_rejected;
 mod sdk;
 mod source;
 mod windows;
@@ -28,19 +31,54 @@ struct Identity {
     feed: String,
     stamp: u32,
     hash: String,
+    #[serde(default)]
+    policy_version: u8,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Intent {
     id: Identity,
     receipt: Receipt,
-    processors: Vec<String>,
+    #[serde(deserialize_with = "read_processors")]
+    processors: Vec<ProcessorStep>,
     history: Vec<u64>,
     parent: Option<String>,
+}
+// M1 intents stored names only; preserve their meaning during recovery.
+fn read_processors<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<ProcessorStep>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StoredStep {
+        Name(String),
+        Full(ProcessorStep),
+    }
+    Vec::<StoredStep>::deserialize(deserializer).map(|steps| {
+        steps
+            .into_iter()
+            .map(|step| match step {
+                StoredStep::Name(name) => ProcessorStep {
+                    name,
+                    args: BTreeMap::new(),
+                },
+                StoredStep::Full(step) => step,
+            })
+            .collect()
+    })
+}
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilterCounts {
+    pub zero: u64,
+    pub full_space: u64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FeedState {
     pub receipt: Receipt,
     pub counts: Counts,
+    #[serde(default)]
+    pub filtered: FilterCounts,
+    #[serde(default)]
+    pub policy_version: u8,
     pub entries: u64,
     pub addresses: u64,
     pub added: u64,
@@ -141,9 +179,10 @@ pub fn apply(
                 feed: feed.as_str().into(),
                 stamp: receipt.stamp,
                 hash: receipt.hash.clone(),
+                policy_version: 1,
             },
             receipt,
-            processors: source.processor.iter().map(|s| s.name.clone()).collect(),
+            processors: source.processor.clone(),
             history: source.history.clone(),
             parent: None,
         };
@@ -158,6 +197,13 @@ fn apply_intent(
     intent: &Intent,
     diagnostics: &mut impl Write,
 ) -> io::Result<FeedState> {
+    if paths.apply.join("rejected.json").try_exists()? {
+        rejection::finish(paths)?;
+        return Err(rejection::reported());
+    }
+    if intent.id.policy_version > 1 {
+        return Err(io::Error::other("unsupported ingestion policy version"));
+    }
     if intent.id.feed != paths.feed.as_str() {
         return Err(io::Error::other("apply intent belongs to another feed"));
     }
@@ -177,22 +223,47 @@ fn apply_intent(
             if ledger::digest(&body)?.1 != intent.receipt.hash {
                 return Err(io::Error::other("inbox body checksum mismatch"));
             }
-            let steps = intent
-                .processors
-                .iter()
-                .map(|name| ProcessorStep {
-                    name: name.clone(),
-                    args: BTreeMap::new(),
-                })
-                .collect::<Vec<_>>();
-            let parser = Parser::new(
+            if intent.id.policy_version != 0 && rejection::known(paths, intent)? {
+                let reason = rejection::explanation(paths, intent)?;
+                crate::log::line(
+                    diagnostics,
+                    format_args!("{}: {reason}", paths.feed.as_str()),
+                );
+                rejection::begin(paths, intent, &reason)?;
+                return Err(rejection::reported());
+            }
+            let constructor = if intent.id.policy_version == 0 {
+                Parser::legacy
+            } else {
+                Parser::new
+            };
+            let parser = constructor(
                 BufReader::new(File::open(body)?),
-                &steps,
+                &intent.processors,
                 paths.feed,
-                diagnostics,
+                &mut *diagnostics,
             )?;
-            let mut source = source::Parsed::new(parser, paths.apply.join("parse.json"));
-            source::publish(&paths.current, paths.feed, &bytes, &mut source)?;
+            let rejected = std::cell::Cell::new(None);
+            let mut source = source::Parsed::new(parser, paths.apply.join("parse.json"), &rejected);
+            let result = source::publish(paths, intent, &bytes, &mut source, &rejected);
+            drop(source);
+            if intent.id.policy_version != 0
+                && result
+                    .as_ref()
+                    .err()
+                    .is_some_and(|e| crate::extract::input_failure(e).is_some())
+            {
+                let reason =
+                    crate::extract::input_failure(result.as_ref().expect_err("checked error"))
+                        .expect("checked input error");
+                crate::log::line(
+                    diagnostics,
+                    format_args!("{}: {reason}", paths.feed.as_str()),
+                );
+                rejection::begin(paths, intent, reason)?;
+                return Err(rejection::reported());
+            }
+            result?;
         }
     }
     checkpoint("current");
@@ -262,6 +333,10 @@ fn cleanup(paths: &Paths) -> io::Result<()> {
     }
     for name in [
         "parse.json",
+        "filter.json",
+        "filter.pending",
+        "reason.json",
+        "reason.pending",
         "journal.json",
         "retention.rows",
         "history.rows",

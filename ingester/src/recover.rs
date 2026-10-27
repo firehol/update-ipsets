@@ -8,6 +8,7 @@ pub fn recover(
     diagnostics: &mut impl Write,
 ) -> io::Result<()> {
     validate_namespace(catalog)?;
+    crate::acquire::recover_artifacts(root)?;
     let feeds = root.path().join("state/feeds");
     if feeds.try_exists()? {
         for feed in names(&feeds)? {
@@ -16,11 +17,21 @@ pub fn recover(
                 continue;
             }
             let paths = Paths::new(root, feed)?;
-            if apply.join("done.json").try_exists()? {
+            if apply.join("rejected.json").try_exists()? {
+                rejection::finish(&paths)?;
+                crate::log::line(
+                    diagnostics,
+                    format_args!("{}: rejected input retained", feed.as_str()),
+                );
+            } else if apply.join("done.json").try_exists()? {
                 cleanup(&paths)?;
             } else if apply.join("intent.json").try_exists()? {
                 let intent = files::read_json(&apply.join("intent.json"))?;
-                apply_intent(root, &paths, &intent, diagnostics)?;
+                report_replay(
+                    apply_intent(root, &paths, &intent, diagnostics),
+                    feed,
+                    diagnostics,
+                )?;
             } else {
                 let entries = fs::read_dir(&apply)?.collect::<io::Result<Vec<_>>>()?;
                 if entries.iter().any(|e| {
@@ -43,7 +54,7 @@ pub fn recover(
             .sources
             .get(&feed)
             .ok_or_else(|| io::Error::other("pending feed is absent from catalog"))?;
-        apply(root, feed, source, diagnostics)?;
+        report_replay(apply(root, feed, source, diagnostics), feed, diagnostics)?;
     }
     if feeds.try_exists()? {
         for feed in names(&feeds)? {
@@ -61,4 +72,18 @@ pub fn recover(
         crate::layout::sync_dir(&staging)?;
     }
     Ok(())
+}
+fn report_replay(
+    result: io::Result<FeedState>,
+    feed: FeedName,
+    diagnostics: &mut impl Write,
+) -> io::Result<()> {
+    match result {
+        Ok(_) => Ok(()),
+        Err(error) if is_rejected(&error) => {
+            crate::log::line(diagnostics, format_args!("{}: {error}", feed.as_str()));
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
 }

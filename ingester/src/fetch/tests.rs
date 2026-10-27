@@ -144,7 +144,7 @@ fn accepts_durable_pair_and_preserves_upstream_validator() {
     assert_eq!(saved, receipt);
     assert_eq!(
         receipt.hash,
-        format!("{:x}", Sha256::digest(b"192.0.2.1\n"))
+        crate::hash::hex(&Sha256::digest(b"192.0.2.1\n"))
     );
     assert!(server.requests.lock().unwrap()[0]
         .to_lowercase()
@@ -240,7 +240,7 @@ fn unchanged_status_hash_and_http_failures() {
     ));
     let server = Server::fixed(200, "", b"same");
     let p = Receipt {
-        hash: format!("{:x}", Sha256::digest(b"same")),
+        hash: crate::hash::hex(&Sha256::digest(b"same")),
         ..previous()
     };
     assert_eq!(
@@ -426,4 +426,92 @@ fn invalid_persisted_validator_is_an_error_not_a_panic() {
         |_| Ok(()),
     );
     assert!(matches!(result, Err(Error::InvalidClock)));
+}
+
+#[test]
+fn configured_request_options_preserve_reference_precedence() {
+    let fixture = Fixture::new();
+    let mut root = fixture.root();
+    let server = Server::fixed(200, "", b"1.2.3.4\n");
+    let source=crate::catalog::Source {
+        attributes:std::collections::BTreeMap::from([
+            ("downloader".into(),"curl".into()),
+            ("downloader_options".into(),"--data a=1 -X patch --user user:pass -H 'Authorization: ignored' -H 'User-Agent: fixture'".into()),
+            ("no_if_modified_since".into(),"false".into()),
+        ]),..Default::default()
+    };
+    let fetcher = Fetcher::for_source(&source).unwrap();
+    assert!(matches!(
+        fetcher
+            .fetch_inner(
+                &mut root,
+                feed(),
+                &server.url,
+                Some(&previous()),
+                || Ok(200),
+                |_| Ok(())
+            )
+            .unwrap(),
+        Outcome::Accepted { .. }
+    ));
+    let requests = server.requests.lock().unwrap();
+    let request = requests[0].to_ascii_lowercase();
+    assert!(request.starts_with("patch / http/1.1\r\n"));
+    assert!(request.contains("authorization: basic dxnlcjpwyxnz\r\n"));
+    assert!(request.contains("user-agent: fixture\r\n"));
+    assert!(!request.contains("if-modified-since:"));
+    assert!(request.contains("content-type: application/x-www-form-urlencoded\r\n"));
+}
+#[test]
+fn static_sources_use_the_same_durable_acceptance_path() {
+    let source = crate::catalog::Source {
+        static_entries: vec!["1.2.3.4".into(), "2.3.4.5/24".into()],
+        ..Default::default()
+    };
+    let fixture = Fixture::new();
+    let mut root = fixture.root();
+    let outcome = crate::acquire::fetch(&mut root, feed(), &source, None).unwrap();
+    let Outcome::Accepted { inbox, mut receipt } = outcome else {
+        panic!("expected accepted static source")
+    };
+    assert_eq!(
+        fs::read(inbox.join("body")).unwrap(),
+        b"1.2.3.4\n2.3.4.5/24\n"
+    );
+    let other = Fixture::new();
+    let mut root = other.root();
+    receipt.stamp = 100;
+    assert_eq!(
+        crate::acquire::fetch(&mut root, feed(), &source, Some(&receipt)).unwrap(),
+        Outcome::Unchanged
+    );
+    let mut fetcher = Fetcher::new();
+    fetcher.max_bytes = 3;
+    assert!(matches!(
+        fetcher.accept(&mut root, feed(), b"four".as_slice(), None),
+        Err(Error::TooLarge)
+    ));
+    assert!(!root
+        .path()
+        .join("spool/inbox")
+        .join(feed().as_str())
+        .exists());
+}
+
+#[test]
+fn local_reader_errors_remain_storage_failures() {
+    struct Broken;
+    impl Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("injected local read failure"))
+        }
+    }
+    let fixture = Fixture::new();
+    let mut root = fixture.root();
+    let fetcher = Fetcher::for_source(&crate::catalog::Source::default()).unwrap();
+    let error = fetcher
+        .accept(&mut root, FeedName::new("broken").unwrap(), Broken, None)
+        .unwrap_err();
+    assert!(matches!(error, Error::Io(_)));
+    assert!(error.requires_recovery());
 }

@@ -10,6 +10,7 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+mod options;
 
 pub const MAX_BODY_BYTES: u64 = 100 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(300);
@@ -62,16 +63,32 @@ impl fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
+impl Error {
+    pub(crate) fn requires_recovery(&self) -> bool {
+        matches!(
+            self,
+            Self::Io(_) | Self::PublicationUncertain(_) | Self::PendingInbox | Self::StaleStaging
+        )
+    }
+}
 impl From<io::Error> for Error {
     fn from(e: io::Error) -> Self {
         Self::Io(e)
     }
 }
 
+struct Acquired<R> {
+    reader: R,
+    reader_error: fn(io::Error) -> Error,
+    fetched_at: u64,
+    last_modified: Option<u64>,
+    started: Instant,
+}
 pub struct Fetcher {
     agent: ureq::Agent,
     max_bytes: u64,
     timeout: Duration,
+    options: options::Options,
 }
 impl Default for Fetcher {
     fn default() -> Self {
@@ -92,7 +109,30 @@ impl Fetcher {
             agent: config.into(),
             max_bytes,
             timeout,
+            options: options::Options::default(),
         }
+    }
+    pub fn for_source(source: &crate::catalog::Source) -> Result<Self, Error> {
+        let mut fetcher = Self::new();
+        if source
+            .attributes
+            .get("downloader")
+            .is_some_and(|v| !matches!(v.as_str(), "" | "curl" | "http"))
+        {
+            return Err(Error::InvalidUrl);
+        }
+        fetcher.options = options::Options::parse(
+            source
+                .attributes
+                .get("downloader_options")
+                .map(String::as_str)
+                .unwrap_or(""),
+        );
+        fetcher.options.no_validator = source
+            .attributes
+            .get("no_if_modified_since")
+            .is_some_and(|v| !v.is_empty());
+        Ok(fetcher)
     }
     /// The previous receipt must describe the last successfully applied update.
     /// Root ownership prevents concurrent acceptance/recovery in this namespace.
@@ -112,7 +152,7 @@ impl Fetcher {
         url: &str,
         previous: Option<&Receipt>,
         mut now: impl FnMut() -> Result<u64, Error>,
-        mut checkpoint: impl FnMut(Point) -> io::Result<()>,
+        checkpoint: impl FnMut(Point) -> io::Result<()>,
     ) -> Result<Outcome, Error> {
         let uri: ureq::http::Uri = url.parse().map_err(|_| Error::InvalidUrl)?;
         if !matches!(uri.scheme_str(), Some("http" | "https")) || uri.host().is_none() {
@@ -135,11 +175,34 @@ impl Fetcher {
             }
         }
         let started = Instant::now();
-        let mut request = self
-            .agent
-            .get(url)
-            .header("User-Agent", "update-ipsets-ingester");
-        if let Some(modified) = previous.and_then(|p| p.last_modified) {
+        let method = if self.options.method.is_empty() {
+            if self.options.data.is_empty() {
+                "GET".into()
+            } else {
+                "POST".into()
+            }
+        } else {
+            self.options.method.to_uppercase()
+        };
+        let mut request = ureq::http::Request::builder()
+            .method(method.as_str())
+            .uri(url)
+            .header("User-Agent", "update-ipsets")
+            .header(
+                "Referer",
+                if self.options.referer.is_empty() {
+                    "https://iplists.firehol.org/"
+                } else {
+                    &self.options.referer
+                },
+            );
+        if !self.options.data.is_empty() {
+            request = request.header("Content-Type", "application/x-www-form-urlencoded");
+        }
+        if let Some(modified) = previous
+            .and_then(|p| p.last_modified)
+            .filter(|_| !self.options.no_validator)
+        {
             // httpdate panics outside its representable calendar range.
             if modified >= 253_402_300_800 {
                 return Err(Error::InvalidClock);
@@ -149,7 +212,23 @@ impl Fetcher {
                 .ok_or(Error::InvalidClock)?;
             request = request.header("If-Modified-Since", httpdate::fmt_http_date(time));
         }
-        let mut response = request.call().map_err(|_| Error::Transport)?;
+        let mut request = request
+            .body(self.options.data.as_bytes())
+            .map_err(|_| Error::InvalidUrl)?;
+        for (key, value) in &self.options.headers {
+            let key = ureq::http::HeaderName::from_bytes(key.as_bytes())
+                .map_err(|_| Error::InvalidUrl)?;
+            let value = ureq::http::HeaderValue::from_str(value).map_err(|_| Error::InvalidUrl)?;
+            request.headers_mut().insert(key, value);
+        }
+        if let Some(user) = self.options.user.as_ref().filter(|v| !v.is_empty()) {
+            request.headers_mut().insert(
+                ureq::http::header::AUTHORIZATION,
+                ureq::http::HeaderValue::from_str(&options::basic(user))
+                    .map_err(|_| Error::InvalidUrl)?,
+            );
+        }
+        let mut response = self.agent.run(request).map_err(|_| Error::Transport)?;
         let status = response.status().as_u16();
         if status == 304 {
             return if previous.is_some() {
@@ -168,18 +247,80 @@ impl Fetcher {
             .and_then(|h| httpdate::parse_http_date(h).ok())
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_secs());
+        self.accept_inner(
+            root,
+            feed,
+            previous,
+            Acquired {
+                reader: response.body_mut().as_reader(),
+                reader_error: |_| Error::Transport,
+                fetched_at,
+                last_modified,
+                started,
+            },
+            now,
+            checkpoint,
+        )
+    }
+    /// Accept a synthetic or artifact body through the same durable inbox protocol.
+    pub fn accept(
+        &self,
+        root: &mut Root,
+        feed: FeedName,
+        reader: impl Read,
+        previous: Option<&Receipt>,
+    ) -> Result<Outcome, Error> {
+        self.accept_inner(
+            root,
+            feed,
+            previous,
+            Acquired {
+                reader,
+                reader_error: Error::Io,
+                fetched_at: unix_now()?,
+                last_modified: None,
+                started: Instant::now(),
+            },
+            unix_now,
+            |_| Ok(()),
+        )
+    }
+    fn accept_inner(
+        &self,
+        root: &mut Root,
+        feed: FeedName,
+        previous: Option<&Receipt>,
+        mut acquired: Acquired<impl Read>,
+        mut now: impl FnMut() -> Result<u64, Error>,
+        mut checkpoint: impl FnMut(Point) -> io::Result<()>,
+    ) -> Result<Outcome, Error> {
+        let inbox = root.path().join("spool/inbox").join(feed.as_str());
+        if exists(&inbox)? {
+            return Err(Error::PendingInbox);
+        }
+        let staging_path = root.path().join("spool/fetch").join(feed.as_str());
+        if exists(&staging_path)? {
+            return Err(Error::StaleStaging);
+        }
+        if let Some(previous) = previous {
+            if acquired.fetched_at <= u64::from(previous.stamp) {
+                return Ok(Outcome::ClockDeferred {
+                    previous_stamp: previous.stamp,
+                });
+            }
+        }
         let mut staging = Staging::create(staging_path)?;
         let result = (|| {
             let mut body = create_file(&staging.path.join("body"))?;
-            let mut reader = response.body_mut().as_reader();
+            let reader = &mut acquired.reader;
             let mut hash = Sha256::new();
             let mut bytes = 0u64;
             let mut buffer = [0; 64 * 1024];
             loop {
-                if started.elapsed() >= self.timeout {
+                if acquired.started.elapsed() >= self.timeout {
                     return Err(Error::Timeout);
                 }
-                let length = reader.read(&mut buffer).map_err(|_| Error::Transport)?;
+                let length = reader.read(&mut buffer).map_err(acquired.reader_error)?;
                 if length == 0 {
                     break;
                 }
@@ -190,13 +331,13 @@ impl Fetcher {
                 body.write_all(&buffer[..length])?;
                 hash.update(&buffer[..length]);
             }
-            let hash = format!("{:x}", hash.finalize());
+            let hash = crate::hash::hex(&hash.finalize());
             if previous.is_some_and(|p| p.hash == hash) {
                 return Ok(Outcome::Unchanged);
             }
             let clock = now()?;
             let stamp = match select_stamp(
-                last_modified.unwrap_or(fetched_at),
+                acquired.last_modified.unwrap_or(acquired.fetched_at),
                 previous.map(|p| p.stamp),
                 clock,
             )? {
@@ -213,8 +354,8 @@ impl Fetcher {
             let receipt = Receipt {
                 hash,
                 stamp,
-                fetched_at,
-                last_modified,
+                fetched_at: acquired.fetched_at,
+                last_modified: acquired.last_modified,
             };
             let mut record = create_file(&staging.path.join("receipt.json"))?;
             serde_json::to_writer(&mut record, &receipt).map_err(io::Error::other)?;

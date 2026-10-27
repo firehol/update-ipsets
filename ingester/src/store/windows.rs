@@ -39,21 +39,24 @@ pub(super) fn publish(
         };
         // Derived inputs have no text parsing diagnostics.
         files::json(&paths.apply.join("parse.json"), &Counts::default())?;
-        source::publish(&paths.current, paths.feed, metadata, &mut source)?;
+        source::publish(
+            paths,
+            intent,
+            metadata,
+            &mut source,
+            &std::cell::Cell::new(None),
+        )?;
     }
     sdk::close_reader(&mut recent)
 }
 fn receipt(parent: &FeedState, minutes: u64) -> Receipt {
-    let hash = format!(
-        "{:x}",
-        Sha256::digest(
-            format!(
-                "window:{}:{}:{}",
-                parent.receipt.stamp, parent.receipt.hash, minutes
-            )
-            .as_bytes()
+    let hash = crate::hash::hex(&Sha256::digest(
+        format!(
+            "window:{}:{}:{}",
+            parent.receipt.stamp, parent.receipt.hash, minutes
         )
-    );
+        .as_bytes(),
+    ));
     Receipt {
         hash,
         stamp: parent.receipt.stamp,
@@ -97,6 +100,7 @@ pub(super) fn build(
                     feed: name,
                     stamp: receipt.stamp,
                     hash: receipt.hash.clone(),
+                    policy_version: 1,
                 },
                 receipt,
                 processors: Vec::new(),

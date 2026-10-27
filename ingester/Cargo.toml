@@ -11,7 +11,11 @@ iprange-livedb = { path = "../../iprange/v4/rust/iprange-livedb" }
 iprange-text = { path = "../../iprange/v4/rust/iprange-text" }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde-saphyr = { version = "=2.0.0", default-features = false, features = ["deserialize"] }
-ureq = { version = "=3.4.2", default-features = false, features = ["rustls", "gzip"] }
+ureq = { version = "=3.5.0", default-features = false, features = ["rustls", "gzip"] }
 httpdate = "=1.0.3"
-sha2 = "=0.10.9"
-serde_json = "=1.0.151"
+sha2 = "=0.11.1"
+serde_json = "=1.0.154"
+regex = "=1.13.1"
+csv = "=1.4.0"
+zip = { version = "=9.1.2", default-features = false, features = ["deflate-flate2"] }
+flate2 = "=1.1.10"

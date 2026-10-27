@@ -1,6 +1,6 @@
 //! The ingester's retained subset of the existing YAML catalog.
 use iprange_livedb::FeedName;
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::{
     collections::BTreeMap,
     fmt, fs,
@@ -11,9 +11,10 @@ use std::{
 pub struct Catalog {
     pub sources: BTreeMap<FeedName, Source>,
     pub merges: BTreeMap<FeedName, Merge>,
+    pub artifacts: BTreeMap<FeedName, Artifact>,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Default, PartialEq)]
 pub struct Source {
     pub url: Option<String>,
     /// Minutes; zero means run once. Missing values remain unspecified.
@@ -21,6 +22,20 @@ pub struct Source {
     pub history: Vec<u64>,
     pub processor: Vec<ProcessorStep>,
     pub ipv: Option<String>,
+    pub static_entries: Vec<String>,
+    pub roles: Vec<String>,
+    pub format: Option<String>,
+    pub attributes: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Artifact {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub frequency: u64,
+    #[serde(default)]
+    pub max_download_size: u64,
+    pub rsync_url: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -32,6 +47,13 @@ struct RawSource {
     #[serde(default)]
     processor: Vec<RawStep>,
     ipv: Option<String>,
+    #[serde(default, rename = "static")]
+    static_entries: Vec<String>,
+    #[serde(default, rename = "use")]
+    roles: Vec<String>,
+    format: Option<String>,
+    #[serde(default)]
+    attributes: BTreeMap<String, serde_saphyr::Spanned<Args>>,
 }
 
 #[derive(Debug, Deserialize, PartialEq)]
@@ -46,9 +68,10 @@ pub struct Merge {
     pub exclude: Vec<String>,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProcessorStep {
     pub name: String,
+    #[serde(default)]
     pub args: BTreeMap<String, String>,
 }
 
@@ -196,13 +219,20 @@ fn error(path: &Path, reason: &'static str) -> CatalogError {
     }
 }
 
-/// Reads only sources/ and merges/. Runtime configuration is never opened.
+/// Reads sources/, merges/ and optional artifacts/. Runtime config is never opened.
 /// Sorted later files replace an entire same-named entry, as in the Go loader.
 pub fn load(root: &Path) -> Result<Catalog, CatalogError> {
     let mut catalog = Catalog::default();
     let mut paths = Vec::new();
     for kind in ["sources", "merges"] {
         collect(&root.join(kind), &mut paths)?;
+    }
+    if root
+        .join("artifacts")
+        .try_exists()
+        .map_err(|_| error(root, "cannot inspect artifacts directory"))?
+    {
+        collect(&root.join("artifacts"), &mut paths)?;
     }
     paths.sort();
     for path in paths {
@@ -212,10 +242,11 @@ pub fn load(root: &Path) -> Result<Catalog, CatalogError> {
         struct Document {
             sources: Option<BTreeMap<String, RawSource>>,
             merges: Option<BTreeMap<String, Merge>>,
+            artifacts: Option<BTreeMap<String, Artifact>>,
         }
         let doc: Document = serde_saphyr::from_str(&text)
             .map_err(|_| error(&path, "invalid catalog YAML or field type"))?;
-        if doc.sources.is_none() && doc.merges.is_none() {
+        if doc.sources.is_none() && doc.merges.is_none() && doc.artifacts.is_none() {
             return Err(error(&path, "missing sources or merges section"));
         }
         for (name, source) in doc.sources.unwrap_or_default() {
@@ -230,7 +261,27 @@ pub fn load(root: &Path) -> Result<Catalog, CatalogError> {
                 history: source.history,
                 processor,
                 ipv: source.ipv,
+                static_entries: source.static_entries,
+                roles: source.roles,
+                format: source.format,
+                attributes: source
+                    .attributes
+                    .into_iter()
+                    .map(|(key, value)| scalar_text(value, &text, &path).map(|value| (key, value)))
+                    .collect::<Result<_, _>>()?,
             };
+            if !source.static_entries.is_empty()
+                && source.url.as_ref().is_some_and(|url| !url.is_empty())
+            {
+                return Err(error(&path, "source cannot combine static entries and URL"));
+            }
+            if source
+                .static_entries
+                .iter()
+                .any(|v| v.is_empty() || v.trim() != v || v.contains(['\r', '\n', '\0']))
+            {
+                return Err(error(&path, "invalid static source entry"));
+            }
             catalog.sources.insert(validate_name(&path, &name)?, source);
         }
         for (name, merge) in doc.merges.unwrap_or_default() {
@@ -239,6 +290,11 @@ pub fn load(root: &Path) -> Result<Catalog, CatalogError> {
                 validate_name(&path, parent)?;
             }
             catalog.merges.insert(name, merge);
+        }
+        for (name, artifact) in doc.artifacts.unwrap_or_default() {
+            catalog
+                .artifacts
+                .insert(validate_name(&path, &name)?, artifact);
         }
     }
     Ok(catalog)

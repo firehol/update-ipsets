@@ -5,7 +5,7 @@ use iprange_text::{classify_v4, colons, cstr, parse_token, Family, FamilyImpl, L
 use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
-    io::{self, BufRead, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     sync::Arc,
 };
 const MAX_RECORD: usize = 1023;
@@ -90,11 +90,11 @@ impl Drop for Dns {
 }
 /// Streams unsorted ranges; bad input lines are counted and skipped.
 /// Dropping the iterator joins any outstanding DNS work, even after I/O errors.
-pub struct Parser<R, W> {
-    reader: R,
+pub struct Parser<R: Read, W> {
+    reader: BufReader<crate::extract::Reader<R>>,
     diagnostics: W,
     feed: FeedName,
-    pipeline: Pipeline,
+    legacy: Option<crate::extract_legacy::Pipeline>,
     dns: Box<dyn Resolve>,
     pending: usize,
     ready: VecDeque<AddressRange<u32>>,
@@ -110,6 +110,17 @@ impl<R: BufRead, W: Write> Parser<R, W> {
     ) -> io::Result<Self> {
         Self::with_resolver(reader, processors, feed, diagnostics, Box::new(Dns::new()))
     }
+    pub(crate) fn legacy(
+        reader: R,
+        processors: &[ProcessorStep],
+        feed: FeedName,
+        diagnostics: W,
+    ) -> io::Result<Self> {
+        let legacy = crate::extract_legacy::Pipeline::new(processors)?;
+        let mut parser = Self::new(reader, &[], feed, diagnostics)?;
+        parser.legacy = Some(legacy);
+        Ok(parser)
+    }
     fn with_resolver(
         reader: R,
         processors: &[ProcessorStep],
@@ -118,10 +129,10 @@ impl<R: BufRead, W: Write> Parser<R, W> {
         dns: Box<dyn Resolve>,
     ) -> io::Result<Self> {
         Ok(Self {
-            reader,
+            reader: BufReader::new(Pipeline::new(processors)?.reader(reader)),
             diagnostics,
             feed,
-            pipeline: Pipeline::new(processors)?,
+            legacy: None,
             dns,
             pending: 0,
             ready: VecDeque::new(),
@@ -253,7 +264,11 @@ impl<R: BufRead, W: Write> Iterator for Parser<R, W> {
                         self.diagnostic("overlong_record");
                         continue;
                     }
-                    let line = self.pipeline.line(&line, self.counts.lines == 1);
+                    let line = if let Some(pipeline) = &self.legacy {
+                        pipeline.line(&line, self.counts.lines == 1)
+                    } else {
+                        line
+                    };
                     self.classify(&line);
                 }
             }

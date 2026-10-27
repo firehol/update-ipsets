@@ -188,3 +188,150 @@ fn null_processor_arguments_keep_go_scalar_spelling() {
     assert_eq!(p[2].args["pattern"], "null");
     assert_eq!(p[2].args["replacement"], "");
 }
+
+#[test]
+fn acquisition_fields_and_optional_artifacts_are_retained() {
+    let fixture = Fixture::new();
+    fixture.source("sources:\n  feed:\n    static: ['1.2.3.4']\n    use: [bogons]\n    format: baseline\n    attributes:\n      no_if_modified_since: false\n      downloader: curl\n      downloader_options: \"--header 'X-Test: value'\"\n");
+    fs::create_dir(fixture.0.join("artifacts")).unwrap();
+    fs::write(fixture.0.join("artifacts/a.yaml"),"artifacts:\n  fixture:\n    type: dronebl_buildzone\n    frequency: 60\n    max_download_size: 1234\n    rsync_url: rsync://example.invalid/module\n").unwrap();
+    let catalog = catalog::load(&fixture.0).unwrap();
+    let source = &catalog.sources[&FeedName::new("feed").unwrap()];
+    assert_eq!(source.static_entries, ["1.2.3.4"]);
+    assert_eq!(source.roles, ["bogons"]);
+    assert_eq!(source.attributes["no_if_modified_since"], "false");
+    assert_eq!(
+        catalog.artifacts[&FeedName::new("fixture").unwrap()].max_download_size,
+        1234
+    );
+    fixture
+        .source("sources:\n  feed:\n    static: ['1.2.3.4']\n    url: https://example.invalid\n");
+    assert!(catalog::load(&fixture.0).is_err());
+}
+
+#[test]
+fn catalog_pass_accounts_static_unavailable_and_provider_inputs() {
+    let fixture = Fixture::new();
+    fixture.source("sources:\n  a_static:\n    ipv: ipv4\n    static: [192.0.2.1]\n    frequency: 60\n  b_missing:\n    ipv: ipv4\n    url: 'https://example.invalid/${INGESTER_TEST_MISSING_CREDENTIAL}'\n    frequency: 60\n  c_provider:\n    ipv: ipv4\n    url: 'https://example.invalid/provider'\n    use: [asn]\n    frequency: 60\n");
+    let root = fixture.0.join("root");
+    fs::create_dir(&root).unwrap();
+    for wanted in ["a_static: applied", "a_static: unchanged"] {
+        let result = Command::new(env!("CARGO_BIN_EXE_update-ipsets-ingester"))
+            .args(["catalog-pass", "--config"])
+            .arg(&fixture.0)
+            .arg("--root")
+            .arg(&root)
+            .env_remove("INGESTER_TEST_MISSING_CREDENTIAL")
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        let stdout = String::from_utf8(result.stdout).unwrap();
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        assert!(stdout.contains(wanted), "{stdout}\n{stderr}");
+        assert!(stdout.contains("b_missing: unavailable"));
+        assert!(stdout.contains("c_provider: outside_scope"));
+        assert!(
+            stderr.contains("unavailable=1, failed=0, outside_scope=1"),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn malformed_document_is_quarantined_without_blocking_other_feeds() {
+    let fixture = Fixture::new();
+    fixture.source("sources:\n  a_invalid:\n    ipv: ipv4\n    static: [not-json]\n    frequency: 60\n    processor:\n      - json_path:\n          path: '$.values[*]'\n  b_good:\n    ipv: ipv4\n    static: [192.0.2.1]\n    frequency: 60\n");
+    let root = fixture.0.join("root");
+    fs::create_dir(&root).unwrap();
+    let run = |command: &str| {
+        Command::new(env!("CARGO_BIN_EXE_update-ipsets-ingester"))
+            .args([command, "--config"])
+            .arg(&fixture.0)
+            .arg("--root")
+            .arg(&root)
+            .output()
+            .unwrap()
+    };
+    let pass = run("catalog-pass");
+    assert!(!pass.status.success());
+    let output = String::from_utf8(pass.stdout).unwrap();
+    assert!(
+        output.contains("a_invalid: failed: input quarantined"),
+        "{output}"
+    );
+    assert!(output.contains("b_good: applied"));
+    assert!(!root.join("spool/inbox/a_invalid").exists());
+    let quarantine = root.join("state/feeds/a_invalid/quarantine");
+    let records: Vec<_> = fs::read_dir(&quarantine).unwrap().collect();
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        fs::read(records[0].as_ref().unwrap().path().join("body")).unwrap(),
+        b"not-json\n"
+    );
+    assert!(run("recover").status.success());
+    assert!(root.join("state/feeds/b_good/feed.json").exists());
+    assert!(!run("catalog-pass").status.success());
+    assert_eq!(fs::read_dir(quarantine).unwrap().count(), 1);
+}
+
+#[test]
+fn json_depth_rejection_is_explicit_and_remains_visible_when_deduplicated() {
+    let fixture = Fixture::new();
+    let body = format!("{}0{}", "[".repeat(128), "]".repeat(128));
+    fixture.source(&format!("sources:\n  depth:\n    ipv: ipv4\n    frequency: 60\n    static: [{}]\n    processor:\n      - json_path:\n          path: '$.missing'\n", serde_json::to_string(&body).unwrap()));
+    let root = fixture.0.join("root");
+    fs::create_dir(&root).unwrap();
+    for _ in 0..2 {
+        let output = Command::new(env!("CARGO_BIN_EXE_update-ipsets-ingester"))
+            .args(["ingest-once", "--config"])
+            .arg(&fixture.0)
+            .arg("--root")
+            .arg(&root)
+            .args(["--feed", "depth"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("JSON nesting exceeds 127 containers"));
+    }
+    let records: Vec<_> = fs::read_dir(root.join("state/feeds/depth/quarantine"))
+        .unwrap()
+        .collect();
+    assert_eq!(records.len(), 1);
+    let reason =
+        fs::read_to_string(records[0].as_ref().unwrap().path().join("reason.json")).unwrap();
+    assert!(reason.contains("JSON nesting exceeds 127 containers"));
+}
+
+#[cfg(unix)]
+#[test]
+fn acquisition_storage_failure_stops_later_feed_before_inbox_publication() {
+    use iprange_livedb::FeedName;
+    use update_ipsets_ingester::{
+        catalog::{Catalog, Source},
+        layout::Root,
+        pass,
+    };
+    let fixture = Fixture::new();
+    let mut root = Root::open(&fixture.0).unwrap();
+    std::os::unix::fs::symlink("a", root.path().join("spool/fetch/a")).unwrap();
+    let mut catalog = Catalog::default();
+    for name in ["a", "z"] {
+        catalog.sources.insert(
+            FeedName::new(name).unwrap(),
+            Source {
+                static_entries: vec!["1.2.3.4".into()],
+                ipv: Some("ipv4".into()),
+                ..Source::default()
+            },
+        );
+    }
+    let summary = pass::run(&mut root, &catalog, &mut Vec::new(), &mut Vec::new());
+    assert_eq!(summary.failed, 1);
+    assert_eq!(summary.unavailable, 1);
+    assert_eq!(summary.applied, 0);
+    assert!(!root.path().join("spool/inbox/a").exists());
+    assert!(!root.path().join("spool/inbox/z").exists());
+    assert!(!root.path().join("state/feeds/z/feed.json").exists());
+}

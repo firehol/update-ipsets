@@ -3,7 +3,22 @@ sources:
     license: Public Domain (IANA / RFC)
     redistributable: true
     label: Authoritative bogons (RFC reserved)
-    url: internal://rfc_reserved
+    static:
+    - 0.0.0.0/8 # Current network; RFC 1122 section 3.2.1.3
+    - 10.0.0.0/8 # RFC 1918 private (10/8); RFC 1918
+    - 100.64.0.0/10 # Carrier-grade NAT; RFC 6598
+    - 127.0.0.0/8 # Loopback; RFC 1122 section 3.2.1.3
+    - 169.254.0.0/16 # Link-local; RFC 3927
+    - 172.16.0.0/12 # RFC 1918 private (172.16/12); RFC 1918
+    - 192.0.0.0/24 # IETF protocol assignments; RFC 6890
+    - 192.0.2.0/24 # TEST-NET-1; RFC 5737
+    - 192.88.99.0/24 # 6to4 relay anycast (deprecated); RFC 7526
+    - 192.168.0.0/16 # RFC 1918 private (192.168/16); RFC 1918
+    - 198.18.0.0/15 # Network benchmarking; RFC 2544
+    - 198.51.100.0/24 # TEST-NET-2; RFC 5737
+    - 203.0.113.0/24 # TEST-NET-3; RFC 5737
+    - 224.0.0.0/4 # IPv4 multicast; RFC 5771
+    - 240.0.0.0/4 # Reserved for future use; RFC 1112
     frequency: 0
     ipv: ipv4
     output: netset
@@ -11,7 +26,7 @@ sources:
     - remove_comments
     processor_raw: remove_comments
     category: special_use
-    info: Hardcoded baseline of the 15 RFC-defined reserved IPv4 ranges (RFC 1918,
+    info: Catalog-defined baseline of the 15 RFC-defined reserved IPv4 ranges (RFC 1918,
       loopback, link-local, multicast, TEST-NET, etc).
     maintainer: FireHOL
     maintainer_url: https://iplists.firehol.org/
@@ -24,13 +39,13 @@ sources:
       run_at: '2026-05-27T06:30:35Z'
       official_name: RFC-defined reserved IPv4 ranges (baseline bogons)
       official_url:
-      short_description: Hardcoded baseline of the 15 RFC-defined reserved IPv4 ranges
+      short_description: Catalog-defined baseline of the 15 RFC-defined reserved IPv4 ranges
         (RFC 1918 private, loopback, link-local, multicast, TEST-NET, and others).
       long_description: A locally-generated baseline of the IPv4 ranges that the IETF/IANA
         reserve for special use — RFC 1918 private networks, loopback, link-local
         autoconfiguration, multicast, the documentation/TEST-NET ranges, the benchmark
         range, the shared CGN range, and others. The list is bundled with the catalog
-        (internal source) and is intentionally static; entries change only when the
+        (static source) and is intentionally static; entries change only when the
         underlying RFCs do. It is intended as a stable bogons floor against which
         observed traffic can be audited.
       roles:
@@ -65,7 +80,7 @@ sources:
       unlist_request:
         url:
         email:
-        instructions: This is an internal baseline. The catalog does not operate a
+        instructions: This is a catalog-maintained baseline. The catalog does not operate a
           per-entry unlist channel; the change must occur in the underlying RFC or
           IANA registry.
       update_frequency:
@@ -75,7 +90,7 @@ sources:
         description: Policy-defined reference data drawn from RFCs and IANA registries.
           Not derived from observation.
       scope_and_intent:
-        description: Hardcoded baseline of the 15 RFC-defined reserved IPv4 ranges
+        description: Catalog-defined baseline of the 15 RFC-defined reserved IPv4 ranges
           (RFC 1918, loopback, link-local, multicast, TEST-NET, etc).
         intended_for:
         - Bogon filtering on internet-facing routers
@@ -92,7 +107,7 @@ sources:
         terms:
       current_status:
         state: active
-        description: Internal baseline maintained inside the catalog. Entries change
+        description: Static baseline maintained inside the catalog. Entries change
           only when the underlying RFC or IANA reservation does.
         successor:
         announcement_date:
