@@ -2,7 +2,8 @@
 
 This experimental command supports catalog checking, one-feed ingestion,
 and crash recovery into a new private root. It supports IPv4 sources using
-processor pipelines and whole-day history windows.
+processor pipelines and whole-day history windows. ASN and geolocation
+providers have a separate IPv4 and IPv6 import path.
 It does not run a scheduler, import legacy history, or deploy a service.
 
 Requires Rust 1.89 or newer and a sibling `iprange` checkout containing
@@ -34,8 +35,7 @@ without echoing YAML values. Feed and merge-input names use the SDK rules.
 
 A successful check validates the retained fields and names. It does not
 check URL reachability, processor availability, merge dependency existence
-or cycles, or whether M1 can ingest a particular source. Provider entries remain valid catalog entries while their mapping imports are
-outside this milestone.
+or cycles, or whether M1 can ingest a particular source. It validates provider roles, formats and family assignments.
 
 All three top-level catalog sections are read from every selected YAML file, regardless
 of which directory contains it. Processor numeric and boolean argument
@@ -98,16 +98,17 @@ cargo run --locked -- catalog-pass --config ../configs/firehol --root <directory
 ```
 
 Each source reports applied, unchanged, unavailable, failed, or outside scope.
-Provider mapping inputs remain outside M2. Rejected input and acquisition failures
+Rejected input and acquisition failures
 allow unrelated sources to continue. Storage errors and uncertain publication
 outcomes stop further mutations pending recovery. Any unavailable or failed input makes the command exit unsuccessfully,
 while preserving successful updates and printing totals. Each download has its
 own timeout; total pass duration scales with the number of configured sources.
-Full M2 acceptance and live-catalog validation remain in progress.
+A successful pass does not imply deployment approval.
 
 Direct registry dependency pins were checked against crates.io latest stable
-releases on 2026-10-26. The SDK keeps its separate Rust 1.74 compatibility contract;
-its older sha2 major can coexist with the ingester's current sha2 release.
+releases on 2026-12-15. The ingester and SDK both pin flate2 1.1.11.
+Rebuild the matching SDK worker after changing the SDK manifest. The SDK
+retains its Rust 1.74 minimum and its separate sha2 major version.
 
 Malformed documents, archives and input-size violations detected before publication
 are quarantined under `state/feeds/<name>/quarantine/<key>/`. Each unique body and
@@ -144,3 +145,33 @@ history or unrelated services.
 The additional artifact lifecycle tests use private transient user units:
 `cargo test --locked --offline supervised_ -- --ignored --test-threads=1` and
 `cargo test --locked --offline transfer_rejects -- --ignored`.
+
+## ASN and geolocation providers
+
+Use the same `ingest-once`, `catalog-pass` and `recover` commands with a private
+root. A source with `use: [asn]` or `use: [geoip]` supplies typed `provider_inputs`.
+Each component declares its URL, format and address family. IPIP currently supplies
+only IPv4. MaxMind URLs require `MAXMIND_LICENSE_KEY` in the environment. Keep
+credentials out of catalog files and command arguments.
+
+A refresh needs all configured components. One `state/providers/<name>/current.json`
+selects the complete generation. The Rust `provider::open` helper reads this
+selection once and opens the matching family files and embedded dictionaries.
+Provider mappings do not enter threat sets. CAIDA uses the most specific prefix.
+Sparse TAR entries are unsupported.
+
+Inspect `state/providers/<name>/attempt.json` for the latest status and Unix time.
+The selected generation, when present, includes IPv4 and IPv6 availability and
+`age_seconds` measured at that attempt. For current age subtract its stamp from
+the current Unix time. A failed refresh leaves the previous selection available.
+A clock deferral requires time to advance beyond that stamp. Rejected provider
+bodies retain evidence under the provider's `quarantine/` directory. Discovery
+and download failures can occur before a body exists.
+
+Allow 100 MiB and 300 seconds per component, 2 GiB decoded per import, 1 MiB per
+text record, and up to 4 GiB of scratch outside SDK builds. Each family build
+allows 1 GiB each for output and workspace. Generation storage is limited to
+16 GiB per provider including reservations. Old generations and unique quarantine
+evidence accumulate. Monitor free space and preserve the whole root on failure.
+Run `recover` after interruption. If recovery fails, preserve the journals,
+inboxes and family files for inspection.

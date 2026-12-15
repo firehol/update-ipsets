@@ -229,9 +229,9 @@ fn catalog_pass_accounts_static_unavailable_and_provider_inputs() {
         let stderr = String::from_utf8(result.stderr).unwrap();
         assert!(stdout.contains(wanted), "{stdout}\n{stderr}");
         assert!(stdout.contains("b_missing: unavailable"));
-        assert!(stdout.contains("c_provider: outside_scope"));
+        assert!(stdout.contains("c_provider: failed"));
         assert!(
-            stderr.contains("unavailable=1, failed=0, outside_scope=1"),
+            stderr.contains("unavailable=1, failed=1, outside_scope=0"),
             "{stderr}"
         );
     }
@@ -334,4 +334,38 @@ fn acquisition_storage_failure_stops_later_feed_before_inbox_publication() {
     assert!(!root.path().join("spool/inbox/a").exists());
     assert!(!root.path().join("spool/inbox/z").exists());
     assert!(!root.path().join("state/feeds/z/feed.json").exists());
+}
+
+#[test]
+fn provider_components_retain_family_and_legacy_url() {
+    let f = Fixture::new();
+    f.source("sources:\n  provider:\n    use: [asn]\n    url: https://example.invalid/legacy\n    format: iptoasn_combined_tsv\n    provider_inputs:\n      - {family: both, url: 'https://example.invalid/combined', format: iptoasn_combined_tsv}\n");
+    let c = catalog::load(&f.0).unwrap();
+    let source = &c.sources[&FeedName::new("provider").unwrap()];
+    assert_eq!(
+        source.url.as_deref(),
+        Some("https://example.invalid/legacy")
+    );
+    assert_eq!(source.provider_inputs.len(), 1);
+    assert_eq!(
+        source.provider_inputs[0].family,
+        update_ipsets_ingester::provider::Family::Both
+    );
+}
+
+#[test]
+fn invalid_provider_components_fail_without_echoing_urls() {
+    for extra in [
+        "use: [asn]\n    url: 'ftp://example.invalid/secret_sentinel'\n    format: iptoasn_combined_tsv",
+        "use: [geoip]\n    provider_inputs: [{family: both, url: 'https://example.invalid/secret_sentinel', format: ip2location_country_zip}]",
+        "use: [asn]\n    provider_inputs: [{family: both, url: 'file:///secret_sentinel', format: iptoasn_combined_tsv}]",
+        "use: [geoip]\n    provider_inputs: [{family: both, url: 'https://example.invalid/secret_sentinel', format: iptoasn_combined_tsv}]",
+        "provider_inputs: [{family: ipv4, url: 'https://example.invalid/secret_sentinel', format: iptoasn_combined_tsv}]",
+        "use: [asn]\n    provider_inputs: [{family: both, url: 'https://example.invalid/secret_sentinel', format: iptoasn_combined_tsv}, {family: ipv6, url: 'https://example.invalid', format: iptoasn_combined_tsv}]",
+    ] {
+        let f = Fixture::new();
+        f.source(&format!("sources:\n  provider:\n    {extra}\n"));
+        let error = catalog::load(&f.0).unwrap_err();
+        assert!(!error.to_string().contains("secret_sentinel"));
+    }
 }

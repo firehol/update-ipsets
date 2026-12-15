@@ -18,6 +18,7 @@ sources:
     hidden: true
     use: [geoip]
     format: maxmind_country_csv
+    provider_inputs: [{"family": "both", "url": "https://download.maxmind.com/app/geoip_download?edition_id=GeoLite2-Country-CSV&license_key=${MAXMIND_LICENSE_KEY}&suffix=zip", "format": "maxmind_country_csv"}]
     enrichment:
       enrichment_schema_version: 2
       run_at: '2026-05-17T12:59:42Z'

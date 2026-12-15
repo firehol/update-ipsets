@@ -1,5 +1,5 @@
 //! One sequential, fully accounted source pass; no retries or scheduler state.
-use crate::{acquire, catalog::Catalog, fetch::Outcome, layout::Root, log, store};
+use crate::{acquire, catalog::Catalog, fetch::Outcome, layout::Root, log, provider, store};
 use std::io::Write;
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -30,16 +30,43 @@ pub fn run(
     let mut needs_recovery = false;
     for (&feed, source) in &catalog.sources {
         let status;
-        if source
-            .roles
-            .iter()
-            .any(|r| matches!(r.as_str(), "asn" | "geoip"))
-        {
-            summary.outside_scope += 1;
-            status = "outside_scope: provider mapping input";
-        } else if needs_recovery {
+        if needs_recovery {
             summary.unavailable += 1;
             status = "unavailable: pass stopped pending recovery";
+        } else if provider::is_provider(source) {
+            match provider::ingest(root, feed, source) {
+                Ok(provider::Outcome::Applied(_)) => {
+                    summary.applied += 1;
+                    status = "applied: provider mapping";
+                }
+                Ok(provider::Outcome::Unchanged(_)) => {
+                    summary.unchanged += 1;
+                    status = "unchanged: provider mapping";
+                }
+                Ok(provider::Outcome::ClockDeferred(stamp)) => {
+                    summary.unavailable += 1;
+                    status = "unavailable: clock deferred";
+                    log::line(
+                        diagnostics,
+                        format_args!("{}: retry after Unix second {stamp}", feed.as_str()),
+                    );
+                }
+                Err(error) => {
+                    needs_recovery = error.requires_recovery();
+                    if matches!(error, provider::Error::Unavailable) {
+                        summary.unavailable += 1;
+                        status = "unavailable: provider acquisition";
+                    } else {
+                        summary.failed += 1;
+                        status = if needs_recovery {
+                            "failed: provider requires recovery"
+                        } else {
+                            "failed: provider input rejected"
+                        };
+                    }
+                    log::line(diagnostics, format_args!("{}: {error}", feed.as_str()));
+                }
+            }
         } else if let Err(error) = store::validate_source(source) {
             summary.failed += 1;
             status = "failed: source validation";

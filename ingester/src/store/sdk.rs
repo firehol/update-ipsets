@@ -2,10 +2,10 @@ use super::files;
 use iprange_livedb::*;
 use serde::{Deserialize, Serialize};
 use std::{fmt::Debug, io, path::Path};
-pub(super) fn check<T, E: Debug>(result: std::result::Result<T, E>) -> io::Result<T> {
+pub(crate) fn check<T, E: Debug>(result: std::result::Result<T, E>) -> io::Result<T> {
     result.map_err(|e| io::Error::other(format!("SDK: {e:?}")))
 }
-pub(super) fn cancellation() -> CancellationToken {
+pub(crate) fn cancellation() -> CancellationToken {
     CancellationToken::new()
 }
 pub(super) fn budget() -> TransactionBudget {
@@ -16,10 +16,10 @@ pub(super) fn budget() -> TransactionBudget {
         max_open_files: 4,
     }
 }
-pub(super) fn immutable_budget() -> ImmutableFeedBudget {
+pub(crate) fn immutable_budget() -> ImmutableFeedBudget {
     ImmutableFeedBudget::new(64 * 1024 * 1024, 262144, 262144, 4)
 }
-pub(super) fn tag(name: &[u8]) -> ValueTag {
+pub(crate) fn tag(name: &[u8]) -> ValueTag {
     ValueTag::new(name).expect("constant SDK value tag")
 }
 #[derive(Serialize, Deserialize)]
@@ -120,11 +120,46 @@ pub(super) fn metadata(writer: &mut LiveWriter, bytes: &[u8]) -> io::Result<()> 
     committed(check(writer.commit(&cancellation()))?)
 }
 /// Reconcile a retained immutable reservation before opening or rebuilding.
-pub(super) fn recover_publication(path: &Path) -> io::Result<()> {
+pub(crate) fn recover_publication(path: &Path) -> io::Result<()> {
     recover_destination(path)?;
     let directory = path
         .parent()
         .ok_or_else(|| io::Error::other("publication parent missing"))?;
+    sweep_outputs(directory)
+}
+
+pub(crate) fn recover_provider_generation(
+    directory: &Path,
+    ipv4: bool,
+    ipv6: bool,
+) -> io::Result<()> {
+    // A prepared sibling may still need its private output to complete publication.
+    for (file, supplied) in [("ipv4.v4", ipv4), ("ipv6.v4", ipv6)] {
+        if supplied {
+            recover_destination(&directory.join(file))?;
+        }
+    }
+    check(publication::list_abandoned_reservation_artifacts(
+        directory,
+        &cancellation(),
+        &mut |entry: &publication::AbandonedReservationEntry| {
+            let removed = publication::remove_abandoned_reservation_artifact(
+                directory,
+                entry.directory_identity,
+                entry.publication_attempt_id,
+                entry.artifact_identity,
+                &cancellation(),
+            )?;
+            if removed.cleanup_state != publication::CleanupState::Clean {
+                return Err(Error::CleanupConflict("reservation cleanup incomplete"));
+            }
+            Ok(publication::AbandonedReservationSinkControl::Continue)
+        },
+    ))?;
+    sweep_outputs(directory)
+}
+
+fn sweep_outputs(directory: &Path) -> io::Result<()> {
     // Root ownership certifies no constructor is active in this directory.
     check(publication::list_abandoned_publication_temps(
         directory,
@@ -177,7 +212,12 @@ fn recover_destination(path: &Path) -> io::Result<()> {
         &cancellation(),
     );
     match result {
-        Ok(result) if result.publication != PublicationStatus::OutcomeUnknown => Ok(()),
+        Ok(result)
+            if result.publication != PublicationStatus::OutcomeUnknown
+                && result.cleanup_state() == publication::CleanupState::Clean =>
+        {
+            Ok(())
+        }
         Ok(_) => Err(io::Error::other("immutable publication unresolved")),
         Err(error) => Err(io::Error::other(format!("publication recovery: {error:?}"))),
     }

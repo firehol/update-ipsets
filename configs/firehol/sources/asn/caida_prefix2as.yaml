@@ -16,6 +16,7 @@ sources:
     hidden: true
     use: [asn]
     format: caida_prefix2as
+    provider_inputs: [{"family": "ipv4", "url": "https://publicdata.caida.org/datasets/routing/routeviews-prefix2as/", "format": "caida_prefix2as"}, {"family": "ipv6", "url": "https://publicdata.caida.org/datasets/routing/routeviews6-prefix2as/", "format": "caida_prefix2as"}]
     enrichment:
       enrichment_schema_version: 2
       run_at: '2026-05-17T19:27:05+00:00'

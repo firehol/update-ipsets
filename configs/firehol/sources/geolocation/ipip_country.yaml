@@ -12,6 +12,7 @@ sources:
     hidden: true
     use: [geoip]
     format: ipip_country_zip
+    provider_inputs: [{"family": "ipv4", "url": "https://cdn.ipip.net/17mon/country.zip", "format": "ipip_country_zip"}]
     enrichment:
       enrichment_schema_version: 2
       run_at: '2026-05-17T19:13:07Z'

@@ -9,13 +9,15 @@ publish = false
 [dependencies]
 iprange-livedb = { path = "../../iprange/v4/rust/iprange-livedb" }
 iprange-text = { path = "../../iprange/v4/rust/iprange-text" }
-serde = { version = "=1.0.229", features = ["derive"] }
-serde-saphyr = { version = "=2.0.0", default-features = false, features = ["deserialize"] }
-ureq = { version = "=3.5.0", default-features = false, features = ["rustls", "gzip"] }
-httpdate = "=1.0.3"
-sha2 = "=0.11.1"
-serde_json = "=1.0.154"
-regex = "=1.13.1"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde-saphyr = { version = "=3.1.0", default-features = false, features = ["deserialize"] }
+ureq = { version = "=3.6.0", default-features = false, features = ["rustls", "gzip"] }
+httpdate = "=1.0.4"
+sha2 = "=0.11.3"
+serde_json = "=1.0.157"
+regex = "=1.13.2"
 csv = "=1.4.0"
-zip = { version = "=9.1.2", default-features = false, features = ["deflate-flate2"] }
-flate2 = "=1.1.10"
+zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2"] }
+flate2 = "=1.1.11"
+maxminddb = { version = "=0.34.0", features = ["mmap"] }
+tar = "=0.4.47"

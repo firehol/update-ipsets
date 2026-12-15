@@ -1,5 +1,5 @@
 //! Bounded extraction before C-compatible address-record parsing.
-mod csv;
+pub(crate) mod csv;
 mod document;
 mod hostname;
 mod json;

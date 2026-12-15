@@ -113,7 +113,16 @@ impl Fetcher {
         }
     }
     pub fn for_source(source: &crate::catalog::Source) -> Result<Self, Error> {
-        let mut fetcher = Self::new();
+        Self::for_source_with_timeout(source, TIMEOUT)
+    }
+    pub(crate) fn for_source_with_timeout(
+        source: &crate::catalog::Source,
+        timeout: Duration,
+    ) -> Result<Self, Error> {
+        if timeout.is_zero() {
+            return Err(Error::Timeout);
+        }
+        let mut fetcher = Self::with_limits(MAX_BODY_BYTES, timeout.min(TIMEOUT));
         if source
             .attributes
             .get("downloader")
@@ -400,7 +409,11 @@ fn unix_now() -> Result<u64, Error> {
         .map(|d| d.as_secs())
         .map_err(|_| Error::InvalidClock)
 }
-fn select_stamp(source: u64, previous: Option<u32>, now: u64) -> Result<Option<u32>, Error> {
+pub(crate) fn select_stamp(
+    source: u64,
+    previous: Option<u32>,
+    now: u64,
+) -> Result<Option<u32>, Error> {
     if previous.is_some_and(|p| u64::from(p) >= now) {
         return Ok(None);
     }

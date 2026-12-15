@@ -14,6 +14,7 @@ sources:
     hidden: true
     use: [asn]
     format: dbip_asn_lite_mmdb
+    provider_inputs: [{"family": "both", "url": "https://download.db-ip.com/free/dbip-asn-lite-{YYYY}-{MM}.mmdb.gz", "format": "dbip_asn_lite_mmdb"}]
     enrichment:
       enrichment_schema_version: 2
       run_at: '2026-05-16T12:49:26Z'

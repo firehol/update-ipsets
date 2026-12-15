@@ -39,8 +39,16 @@ pub(super) fn record(
     lazy: bool,
     comments: bool,
 ) -> io::Result<Option<Vec<Vec<u8>>>> {
+    record_bounded(reader, lazy, comments, MATERIALIZE_LIMIT)
+}
+pub(crate) fn record_bounded(
+    reader: &mut impl BufRead,
+    lazy: bool,
+    comments: bool,
+    limit: usize,
+) -> io::Result<Option<Vec<Vec<u8>>>> {
     let mut line = loop {
-        let line = physical(reader, MATERIALIZE_LIMIT)?;
+        let line = physical(reader, limit)?;
         if line.is_empty() {
             return Ok(None);
         }
@@ -64,7 +72,7 @@ pub(super) fn record(
                 if !quoted {
                     break true;
                 }
-                line = physical(reader, MATERIALIZE_LIMIT - consumed)?;
+                line = physical(reader, limit - consumed)?;
                 pos = 0;
                 consumed += line.len();
                 if line.is_empty() {
@@ -105,7 +113,7 @@ pub(super) fn record(
             }
         };
         retained += field.len() + std::mem::size_of::<Vec<u8>>();
-        if retained > MATERIALIZE_LIMIT {
+        if retained > limit {
             return Err(super::invalid_body(
                 "CSV record exceeds materialization limit",
             ));

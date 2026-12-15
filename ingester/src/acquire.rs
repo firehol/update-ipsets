@@ -99,7 +99,7 @@ pub fn fetch(
         .fetch(root, feed, &url, previous)
         .map_err(Into::into)
 }
-fn expand(url: &str, lookup: impl Fn(&str) -> Option<String>) -> Result<String, Error> {
+pub(crate) fn expand(url: &str, lookup: impl Fn(&str) -> Option<String>) -> Result<String, Error> {
     let mut rest = url;
     let mut out = String::new();
     while let Some(start) = rest.find("${") {

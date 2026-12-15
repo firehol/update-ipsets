@@ -9,6 +9,7 @@ pub fn recover(
 ) -> io::Result<()> {
     validate_namespace(catalog)?;
     crate::acquire::recover_artifacts(root)?;
+    crate::provider::recover(root)?;
     let feeds = root.path().join("state/feeds");
     if feeds.try_exists()? {
         for feed in names(&feeds)? {

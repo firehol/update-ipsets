@@ -7,7 +7,7 @@ pub(crate) mod files;
 mod ledger;
 mod rejection;
 pub use rejection::is_rejected;
-mod sdk;
+pub(crate) mod sdk;
 mod source;
 mod windows;
 mod workflow;
@@ -134,6 +134,11 @@ pub fn state(root: &Root, feed: FeedName) -> io::Result<Option<FeedState>> {
     }
 }
 pub fn validate_source(source: &Source) -> io::Result<()> {
+    if crate::provider::is_provider(source) {
+        return Err(io::Error::other(
+            "provider mappings require provider import",
+        ));
+    }
     if source.ipv.as_deref() != Some("ipv4") {
         return Err(io::Error::other("M1 requires an IPv4 source"));
     }

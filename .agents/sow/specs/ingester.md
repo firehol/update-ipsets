@@ -136,7 +136,7 @@ Under the root lock, recovery resolves destination publication reservations
 before removing abandoned private outputs through SDK identity-checked
 maintenance APIs. Filename patterns alone are not cleanup authority.
 
-## M2 implementation in progress
+## M2 processors and catalog pass
 
 The catalog also retains `static`, `use`, `format`, ordinary-feed `attributes`
 and optional `artifacts/` definitions. Static entries cannot coexist with a
@@ -170,7 +170,7 @@ URL environment substitution does not expand variables in option strings.
 Authorization header. Error messages do not include URLs, header values or bodies.
 
 Artifact child acquisition and catalog-pass reporting are implemented below.
-M2 acceptance and live validation are still in progress; no deployment approval is implied.
+SOW-0129 records validation coverage and exceptions. Deployment requires separate approval.
 
 ### Artifact child acquisition
 
@@ -206,8 +206,8 @@ then normal application applies policy20A. Work databases are reusable derived s
 under `state/artifacts/<parent>/work`, with SDK publication recovery before reuse.
 
 `catalog-pass` traverses each configured source sequentially under the retained root
-lock, following recovery. It reports one outcome per source and aggregate totals;
-provider mapping inputs are outside scope. Missing credentials, unavailable bodies
+lock, following recovery. It reports one outcome per source and aggregate totals.
+Provider sources dispatch through the mapping importer. Missing credentials, unavailable bodies
 and clock deferrals are unavailable, never successes. Storage failures and uncertain or post-publication failures halt further mutations,
 accounting remaining in-scope sources as unavailable until recovery. Typed pre-publication
 input failures with confirmed SDK cleanup are isolated per feed instead. Any failed or unavailable source makes the command return failure, without
@@ -247,3 +247,43 @@ readable with a generic rejection reason. Pre-marker reason staging is owned by
 both successful and rejected application cleanup.
 
 Regex matching deliberately uses Unicode 16 tables from the pinned Rust regex library, rather than Go Unicode 17. Newly assigned Unicode 17 characters can therefore match differently; Unicode 17-only property names are rejected as configuration errors. The translated regex syntax tree has a nesting limit of 250, so some deeply nested Go patterns are rejected. This bound includes syntax introduced by compatibility translation; it is not a count of input parentheses.
+
+
+## Provider imports — approved contract (SOW-0130)
+
+Provider inputs retain independent ASN/organization or geographic membership meaning;
+they never enter threat membership. Optional `provider_inputs` entries select explicit
+`family: ipv4|ipv6|both`, HTTP `url`, and typed `format`, retaining legacy catalog URLs.
+A generation pairs family files and embedded dictionaries; one atomic manifest selects
+it. Prior selected data remains usable after failed refresh, with explicit attempt and
+age information. Family not supplied is distinct from supplied-empty or failed input.
+Approved resource ceilings and lifecycle gates are recorded in SOW-0130.
+
+The ingester library denies unsafe code by default. Decision43A permits one private
+MMDB owner module to call the dependency's mapped constructor. It creates its own file,
+closes writable handles before mapping, scopes every borrowed record to the reader,
+and drops the mapping before cleanup. Other processes must not alter ingester-private
+work files. Main remains `forbid(unsafe_code)`. Local mapping/I/O failures are operational
+errors requiring recovery, not invalid-input quarantine. SOW-0130 records the validation limits.
+
+Sparse TAR members are explicitly unsupported by provider imports and reject the
+attempt without replacing current data. This user-approved exception covers old
+GNU sparse entries and GNU sparse PAX metadata. Ordinary TAR, GNU long names and
+PAX path/size overrides remain supported within the header and decoded-byte limits.
+
+The catalog selects up to two non-overlapping family components. Legacy typed
+URLs default to IPv4. Numeric IP2Location components require an explicit single
+family. CAIDA uses the longest covering prefix with the first equal prefix winning.
+Provider metadata stores a sorted dictionary shared by both family files. ASN
+direct values index exact ASN/organization pairs. Geographic membership feed names
+encode dictionary indices and allow overlapping labels. The ordinary feed policy
+that removes zero and full-space coverage does not apply here.
+
+Under state/providers/<name>/, current.json selects one immutable generation
+and attempt.json reports the latest attempt and selected age at that time.
+Component changes and acquisition settings participate in generation identity.
+Replay validates the accepted receipts, both supplied destinations and the
+selection before inbox cleanup. Failed input cannot replace the last complete
+selection. Rejected evidence and earlier generations have no automatic pruning.
+Reserve candidate and serial build workspace capacity against the 16 GiB provider
+generation ceiling. Unknown residue or unresolved SDK publication stops mutation.

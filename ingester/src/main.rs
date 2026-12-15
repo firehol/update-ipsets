@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 use iprange_livedb::FeedName;
 use std::{env, ffi::OsString, io, path::Path, process::ExitCode};
-use update_ipsets_ingester::{acquire, catalog, fetch::Outcome, layout::Root, log, store};
+use update_ipsets_ingester::{
+    acquire, catalog, fetch::Outcome, layout::Root, log, provider, store,
+};
 const USAGE: &str = "Usage: update-ipsets-ingester check-catalog --config <directory>\n       update-ipsets-ingester catalog-pass --config <directory> --root <directory>\n       update-ipsets-ingester ingest-once --config <directory> --root <directory> --feed <name>\n       update-ipsets-ingester recover --config <directory> --root <directory>";
 fn main() -> ExitCode {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
@@ -50,7 +52,11 @@ fn run(args: &[OsString]) -> Result<String, Box<dyn std::error::Error>> {
             .sources
             .get(&feed)
             .ok_or("feed not found in catalog")?;
-        store::validate_source(source)?;
+        if provider::is_provider(source) {
+            provider::validate(source)?;
+        } else {
+            store::validate_source(source)?;
+        }
         Some((feed, source))
     } else {
         None
@@ -74,6 +80,23 @@ fn run(args: &[OsString]) -> Result<String, Box<dyn std::error::Error>> {
     let Some((feed, source)) = selected else {
         return Ok("Recovery complete".into());
     };
+    if provider::is_provider(source) {
+        return match provider::ingest(&mut root, feed, source)? {
+            provider::Outcome::Applied(m) => Ok(format!(
+                "Applied provider {}: stamp={}, ipv4={}, ipv6={}",
+                feed.as_str(),
+                m.stamp,
+                m.ipv4,
+                m.ipv6
+            )),
+            provider::Outcome::Unchanged(_) => Ok(format!("Unchanged provider: {}", feed.as_str())),
+            provider::Outcome::ClockDeferred(stamp) => Err(format!(
+                "Clock deferred {}: retry after Unix second {stamp}",
+                feed.as_str()
+            )
+            .into()),
+        };
+    }
     let previous = store::state(&root, feed)?;
     match acquire::Session::default().fetch(
         &mut root,

@@ -45,3 +45,6 @@ Thumbs.db
 
 TODO-*.md
 !.agents/sow/todo-history/TODO-*.md
+
+# Cargo fallback output; normal ingester builds share the SDK target.
+/ingester/target/

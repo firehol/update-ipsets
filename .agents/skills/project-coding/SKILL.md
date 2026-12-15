@@ -387,3 +387,13 @@ description: "Go, React, config, and repo conventions for update-ipsets. MUST be
   reference contract with oracle fixtures instead of assuming library equivalence.
 - Static and HTTP bodies share one durable acceptance implementation. Never create
   a second timestamp, hashing or inbox-publication protocol for synthetic inputs.
+
+### Rust provider imports
+
+- Keep ASN and geoip data outside ordinary membership and history. Validate legacy
+  and explicit component plans before accepting them and during journal replay.
+- Hold component locks until settlement. Resolve all supplied family destinations
+  before sweeping SDK private artifacts in their shared generation directory.
+  Verify the selected files before releasing the last accepted input.
+- Keep provider metadata, labels and acquired bytes within SOW-0130 limits.
+  Never persist expanded credentials or infer numeric IP2Location family from values.

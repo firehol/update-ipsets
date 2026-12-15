@@ -400,3 +400,17 @@ unit ownership, invalid output and descendants surviving main-process exit. A ma
 process exiting does not prove its cgroup is empty; keep `ExitType=cgroup` and verify
 cgroup disappearance or explicit `populated 0`. Never rebuild shared test executables
 while subprocess crash tests are running.
+
+### Rust provider validation
+
+- Use the Go helper above with the ignored library filter `provider::parity`
+  and `--ignored --skip downloaded_body`. Synthetic Go MMDB comparisons use raw
+  databases. Check Rust archive decoding separately and use independent IPv6 ranges.
+- For `provider::parity::downloaded_body`, set `INGESTER_PROVIDER_FORMAT` and
+  `INGESTER_PROVIDER_BODY` plus `INGESTER_PROVIDER_MMDB` for raw MMDB references.
+  Investigate differences. Nested CAIDA prefixes need an independent longest-prefix
+  oracle because the Go loader uses different overlap semantics.
+- For `provider::limits::public_components`, supply `INGESTER_PROVIDER_FORMAT`
+  and `INGESTER_PROVIDER_SAMPLES` containing each required `<format>-<family>`
+  file (ipv4, ipv6 or both). Run from ingester/ with task-private TMPDIR.
+  Measure the prebuilt release test executable separately from compilation.

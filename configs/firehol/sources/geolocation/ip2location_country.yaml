@@ -13,6 +13,7 @@ sources:
     hidden: true
     use: [geoip]
     format: ip2location_country_zip
+    provider_inputs: [{"family": "ipv4", "url": "https://download.ip2location.com/lite/IP2LOCATION-LITE-DB1.CSV.ZIP", "format": "ip2location_country_zip"}, {"family": "ipv6", "url": "https://download.ip2location.com/lite/IP2LOCATION-LITE-DB1.IPV6.CSV.ZIP", "format": "ip2location_country_zip"}]
     enrichment:
       enrichment_schema_version: 2
       run_at: '2026-05-16T13:19:09Z'

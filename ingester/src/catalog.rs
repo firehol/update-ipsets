@@ -17,6 +17,7 @@ pub struct Catalog {
 #[derive(Debug, Default, PartialEq)]
 pub struct Source {
     pub url: Option<String>,
+    pub provider_inputs: Vec<crate::provider::Input>,
     /// Minutes; zero means run once. Missing values remain unspecified.
     pub frequency: Option<u64>,
     pub history: Vec<u64>,
@@ -41,6 +42,8 @@ pub struct Artifact {
 #[derive(Deserialize)]
 struct RawSource {
     url: Option<String>,
+    #[serde(default)]
+    provider_inputs: Vec<crate::provider::Input>,
     frequency: Option<u64>,
     #[serde(default)]
     history: Vec<u64>,
@@ -257,6 +260,7 @@ pub fn load(root: &Path) -> Result<Catalog, CatalogError> {
                 .collect::<Result<_, _>>()?;
             let source = Source {
                 url: source.url,
+                provider_inputs: source.provider_inputs,
                 frequency: source.frequency,
                 history: source.history,
                 processor,
@@ -282,6 +286,8 @@ pub fn load(root: &Path) -> Result<Catalog, CatalogError> {
             {
                 return Err(error(&path, "invalid static source entry"));
             }
+            crate::provider::validate(&source)
+                .map_err(|_| error(&path, "invalid provider configuration"))?;
             catalog.sources.insert(validate_name(&path, &name)?, source);
         }
         for (name, merge) in doc.merges.unwrap_or_default() {

@@ -18,12 +18,14 @@ import (
 )
 
 type request struct {
-	Steps         []config.ProcessorStep
-	Input         []byte
-	InputPath     string
-	HashOnly      bool
-	FinalSet      bool
-	ArtifactParts *[]string
+	ProviderRole   string
+	ProviderFormat string
+	Steps          []config.ProcessorStep
+	Input          []byte
+	InputPath      string
+	HashOnly       bool
+	FinalSet       bool
+	ArtifactParts  *[]string
 }
 type response struct {
 	Output []int
@@ -33,6 +35,9 @@ type response struct {
 }
 
 func run(req request) (reply response) {
+	if req.ProviderRole != "" {
+		return provider(req)
+	}
 	dir, err := os.MkdirTemp("", "processor-reference-")
 	if err != nil {
 		return response{Failed: true}
