@@ -14,7 +14,7 @@ pub struct Catalog {
     pub artifacts: BTreeMap<FeedName, Artifact>,
 }
 
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default, PartialEq, Serialize)]
 pub struct Source {
     pub url: Option<String>,
     pub provider_inputs: Vec<crate::provider::Input>,
@@ -29,7 +29,7 @@ pub struct Source {
     pub attributes: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct Artifact {
     #[serde(rename = "type")]
     pub kind: String,

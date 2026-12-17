@@ -317,3 +317,153 @@ fn artifact_storage_failure_stops_later_feed() {
     drop(root);
     fs::remove_dir_all(base).unwrap();
 }
+
+fn family() -> (FeedName, Catalog) {
+    let parent = FeedName::new("parent").unwrap();
+    let mut catalog = Catalog::default();
+    catalog.artifacts.insert(
+        parent,
+        Artifact {
+            kind: "dronebl_buildzone".into(),
+            frequency: 60,
+            max_download_size: 128,
+            rsync_url: Some("rsync://example.invalid/module".into()),
+        },
+    );
+    for name in ["first", "second"] {
+        let source = Source {
+            url: Some(format!("artifact://parent?parts={name}")),
+            ipv: Some("ipv4".into()),
+            ..Source::default()
+        };
+        assert_eq!(Session::parent(&source).unwrap(), Some(parent));
+        catalog.sources.insert(FeedName::new(name).unwrap(), source);
+    }
+    (parent, catalog)
+}
+
+fn fake_download(root: &Root, parent: FeedName, config: &Artifact) -> Session {
+    let mut session = Session::scheduled(root, parent, config).unwrap();
+    session
+        .raw(parent, config, || {
+            let raw = spool(root, parent)?.join("buildzone");
+            fs::write(
+                &raw,
+                b"$DATASET x first\n192.0.2.1\n$DATASET x second\n192.0.2.4/30\n",
+            )?;
+            File::open(&raw)?.sync_all()?;
+            Ok(raw)
+        })
+        .unwrap();
+    session
+}
+
+#[test]
+fn interrupted_fanout_replays_one_parent_and_settles_each_child_once() {
+    let (parent, catalog) = family();
+    let config = &catalog.artifacts[&parent];
+    let first = FeedName::new("first").unwrap();
+    let second = FeedName::new("second").unwrap();
+    if let Some(base) = std::env::var_os("INGESTER_FANOUT_TEST_ROOT") {
+        let mut root = Root::open(Path::new(&base)).unwrap();
+        let mut session = fake_download(&root, parent, config);
+        assert!(matches!(
+            session
+                .fetch(&mut root, &catalog, first, &catalog.sources[&first], None)
+                .unwrap(),
+            Outcome::Accepted { .. }
+        ));
+        // Leave the first child in its durable inbox and the second unstarted.
+        std::process::exit(86);
+    }
+    let base = scratch("fanout");
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "acquire::artifact::tests::interrupted_fanout_replays_one_parent_and_settles_each_child_once"])
+        .env("INGESTER_FANOUT_TEST_ROOT", &base)
+        .status().unwrap();
+    assert_eq!(status.code(), Some(86));
+    let mut root = Root::open(&base).unwrap();
+    for _ in 0..2 {
+        store::recover(&mut root, &catalog, &mut io::sink()).unwrap();
+    }
+    let previous = store::state(&root, first).unwrap().unwrap();
+    assert_eq!(previous.addresses, 1);
+    assert!(store::state(&root, second).unwrap().is_none());
+    let mut session = Session::scheduled(&root, parent, config).unwrap();
+    session
+        .raw(parent, config, || panic!("duplicate transfer"))
+        .unwrap();
+    assert!(matches!(
+        session
+            .fetch(
+                &mut root,
+                &catalog,
+                first,
+                &catalog.sources[&first],
+                Some(&previous.receipt)
+            )
+            .unwrap(),
+        Outcome::Unchanged
+    ));
+    assert!(matches!(
+        session
+            .fetch(&mut root, &catalog, second, &catalog.sources[&second], None)
+            .unwrap(),
+        Outcome::Accepted { .. }
+    ));
+    let state = store::apply(
+        &mut root,
+        second,
+        &catalog.sources[&second],
+        &mut io::sink(),
+    )
+    .unwrap();
+    assert_eq!(state.addresses, 4);
+    session.finish_round(&root, parent).unwrap();
+
+    let mut next = Session::scheduled(&root, parent, config).unwrap();
+    let mut attempts = 0;
+    for _ in 0..2 {
+        let failure = next.raw(parent, config, || {
+            attempts += 1;
+            Err(Error::ArtifactUnavailable("fixture failure".into()))
+        });
+        assert!(matches!(failure, Err(Error::ArtifactUnavailable(_))));
+    }
+    assert_eq!(attempts, 1);
+    next.finish_round(&root, parent).unwrap();
+    assert_eq!(
+        store::state(&root, first).unwrap().unwrap().receipt.stamp,
+        previous.receipt.stamp
+    );
+    drop(root);
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn fanout_rejects_modified_body_and_never_reuses_another_upstream() {
+    let (parent, mut catalog) = family();
+    let config = catalog.artifacts.get_mut(&parent).unwrap();
+    let base = scratch("fanout-identity");
+    let root = Root::open(&base).unwrap();
+    drop(fake_download(&root, parent, config));
+    let directory = spool(&root, parent).unwrap();
+    assert!(job::Job::prepare(&directory, "fixture").is_err());
+    let raw = directory.join("buildzone");
+    let mut bytes = fs::read(&raw).unwrap();
+    bytes[0] ^= 1;
+    fs::write(&raw, &bytes).unwrap();
+    assert!(Session::scheduled(&root, parent, config).is_err());
+    assert!(directory.join("fanout.json").exists());
+    bytes[0] ^= 1;
+    fs::write(&raw, &bytes).unwrap();
+    config.rsync_url = Some("rsync://example.invalid/replacement".into());
+    let mut changed = Session::scheduled(&root, parent, config).unwrap();
+    assert!(matches!(
+        changed.raw(parent, config, || Err(Error::MissingEnvironment)),
+        Err(Error::ArtifactUnavailable(_))
+    ));
+    assert_eq!(fs::read(&raw).unwrap(), bytes);
+    drop(root);
+    fs::remove_dir_all(base).unwrap();
+}

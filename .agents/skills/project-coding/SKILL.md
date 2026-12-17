@@ -397,3 +397,15 @@ description: "Go, React, config, and repo conventions for update-ipsets. MUST be
   Verify the selected files before releasing the last accepted input.
 - Keep provider metadata, labels and acquired bytes within SOW-0130 limits.
   Never persist expanded credentials or infer numeric IP2Location family from values.
+
+### Rust daemon
+
+- Persist each attempt before dispatch. Check selected stamps on restart.
+  Publish one feed at a time while independent workers stage their own inboxes.
+- Bind HTTP conditions to the applied receipt and request. Preserve the accepted
+  processing policy across a crash before application. Redirects require a fresh
+  request. A provider refresh needs all components and one manifest switch.
+- Preserve legacy generations and unknown residue. Verify the journaled
+  predecessor before selecting a replacement. Preserve fan-out proof until
+  every child settles. Never log expanded request details or synchronously
+  write diagnostics from the daemon's scheduling or publication paths.

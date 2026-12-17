@@ -11,6 +11,24 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 mod options;
+mod validator;
+use ureq::ResponseExt;
+pub(crate) use validator::matches_source;
+use validator::Prior;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Policy {
+    pub processor: Vec<crate::catalog::ProcessorStep>,
+    pub history: Vec<u64>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Accepted {
+    #[serde(flatten)]
+    pub receipt: Receipt,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<Policy>,
+}
 
 pub const MAX_BODY_BYTES: u64 = 100 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(300);
@@ -89,6 +107,8 @@ pub struct Fetcher {
     max_bytes: u64,
     timeout: Duration,
     options: options::Options,
+    config_digest: String,
+    policy: Option<Policy>,
 }
 impl Default for Fetcher {
     fn default() -> Self {
@@ -110,6 +130,8 @@ impl Fetcher {
             max_bytes,
             timeout,
             options: options::Options::default(),
+            config_digest: String::new(),
+            policy: None,
         }
     }
     pub fn for_source(source: &crate::catalog::Source) -> Result<Self, Error> {
@@ -141,10 +163,35 @@ impl Fetcher {
             .attributes
             .get("no_if_modified_since")
             .is_some_and(|v| !v.is_empty());
+        // The serialized settings and expanded URL stay in memory only.
+        let config = serde_json::to_vec(&(
+            &source.url,
+            &source.attributes,
+            &source.processor,
+            &source.ipv,
+            &source.format,
+            &source.roles,
+            &source.history,
+        ))
+        .map_err(io::Error::other)?;
+        fetcher.config_digest = crate::hash::hex(&Sha256::digest(config));
+        if source.ipv.as_deref() == Some("ipv4") {
+            fetcher.policy = Some(Policy {
+                processor: source.processor.clone(),
+                history: source.history.clone(),
+            });
+        }
         Ok(fetcher)
     }
+    pub(crate) fn request_digest(&self, url: &str) -> String {
+        let mut digest = Sha256::new();
+        digest.update(self.config_digest.as_bytes());
+        digest.update([0]);
+        digest.update(url.as_bytes());
+        crate::hash::hex(&digest.finalize())
+    }
     /// The previous receipt must describe the last successfully applied update.
-    /// Root ownership prevents concurrent acceptance/recovery in this namespace.
+    /// Dispatch at most one acquisition per feed under the retained root lock.
     pub fn fetch(
         &self,
         root: &mut Root,
@@ -152,14 +199,42 @@ impl Fetcher {
         url: &str,
         previous: Option<&Receipt>,
     ) -> Result<Outcome, Error> {
-        self.fetch_inner(root, feed, url, previous, unix_now, |_| Ok(()))
+        self.fetch_shared(root, feed, url, previous)
     }
-    fn fetch_inner(
+    pub(crate) fn fetch_shared(
         &self,
-        root: &mut Root,
+        root: &Root,
         feed: FeedName,
         url: &str,
         previous: Option<&Receipt>,
+    ) -> Result<Outcome, Error> {
+        let prior = Prior::load(root, feed, previous, self.request_digest(url))?;
+        self.fetch_inner(root, feed, url, prior, unix_now, |_| Ok(()))
+    }
+    /// Provider publication owns its own component bindings. Always stage a
+    /// successful body so that mixed changed and unchanged bundles can rebuild.
+    pub(crate) fn fetch_component(
+        &self,
+        root: &Root,
+        feed: FeedName,
+        url: &str,
+        last_modified: Option<u64>,
+    ) -> Result<Outcome, Error> {
+        self.fetch_inner(
+            root,
+            feed,
+            url,
+            Prior::component(last_modified),
+            unix_now,
+            |_| Ok(()),
+        )
+    }
+    fn fetch_inner(
+        &self,
+        root: &Root,
+        feed: FeedName,
+        url: &str,
+        prior: Prior<'_>,
         mut now: impl FnMut() -> Result<u64, Error>,
         checkpoint: impl FnMut(Point) -> io::Result<()>,
     ) -> Result<Outcome, Error> {
@@ -176,7 +251,7 @@ impl Fetcher {
             return Err(Error::StaleStaging);
         }
         let fetched_at = now()?;
-        if let Some(prev) = previous {
+        if let Some(prev) = prior.previous {
             if fetched_at <= u64::from(prev.stamp) {
                 return Ok(Outcome::ClockDeferred {
                     previous_stamp: prev.stamp,
@@ -208,10 +283,10 @@ impl Fetcher {
         if !self.options.data.is_empty() {
             request = request.header("Content-Type", "application/x-www-form-urlencoded");
         }
-        if let Some(modified) = previous
-            .and_then(|p| p.last_modified)
-            .filter(|_| !self.options.no_validator)
-        {
+        let validator = prior
+            .last_modified
+            .filter(|_| !self.options.no_validator && method == "GET");
+        if let Some(modified) = validator {
             // httpdate panics outside its representable calendar range.
             if modified >= 253_402_300_800 {
                 return Err(Error::InvalidClock);
@@ -227,6 +302,12 @@ impl Fetcher {
         for (key, value) in &self.options.headers {
             let key = ureq::http::HeaderName::from_bytes(key.as_bytes())
                 .map_err(|_| Error::InvalidUrl)?;
+            // Conditional headers are owned exclusively by the receipt protocol.
+            if key == ureq::http::header::IF_MODIFIED_SINCE
+                || key == ureq::http::header::IF_NONE_MATCH
+            {
+                continue;
+            }
             let value = ureq::http::HeaderValue::from_str(value).map_err(|_| Error::InvalidUrl)?;
             request.headers_mut().insert(key, value);
         }
@@ -237,21 +318,55 @@ impl Fetcher {
                     .map_err(|_| Error::InvalidUrl)?,
             );
         }
-        let mut response = self.agent.run(request).map_err(|_| Error::Transport)?;
+        // A Last-Modified date for the first URI cannot validate a redirect target.
+        let mut response = if validator.is_some() {
+            let direct: ureq::Agent = ureq::Agent::config_builder()
+                .timeout_global(Some(self.timeout))
+                .max_redirects(0)
+                .http_status_as_error(false)
+                .build()
+                .into();
+            let response = direct.run(request.clone()).map_err(|_| Error::Transport)?;
+            if matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+                request
+                    .headers_mut()
+                    .remove(ureq::http::header::IF_MODIFIED_SINCE);
+                let remaining = self
+                    .timeout
+                    .checked_sub(started.elapsed())
+                    .ok_or(Error::Timeout)?;
+                let follow: ureq::Agent = ureq::Agent::config_builder()
+                    .timeout_global(Some(remaining))
+                    .max_redirects(10)
+                    .http_status_as_error(false)
+                    .build()
+                    .into();
+                let full = follow.run(request).map_err(|_| Error::Transport)?;
+                if full.status().as_u16() == 304 {
+                    return Err(Error::UnexpectedNotModified);
+                }
+                full
+            } else {
+                response
+            }
+        } else {
+            self.agent.run(request).map_err(|_| Error::Transport)?
+        };
         let status = response.status().as_u16();
         if status == 304 {
-            return if previous.is_some() {
+            return if validator.is_some() {
                 Ok(Outcome::Unchanged)
             } else {
                 Err(Error::UnexpectedNotModified)
             };
         }
-        if !(200..300).contains(&status) {
+        if status != 200 {
             return Err(Error::Http(status));
         }
         let last_modified = response
             .headers()
             .get("Last-Modified")
+            .filter(|_| response.get_uri() == &uri)
             .and_then(|h| h.to_str().ok())
             .and_then(|h| httpdate::parse_http_date(h).ok())
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
@@ -259,7 +374,7 @@ impl Fetcher {
         self.accept_inner(
             root,
             feed,
-            previous,
+            prior,
             Acquired {
                 reader: response.body_mut().as_reader(),
                 reader_error: |_| Error::Transport,
@@ -279,15 +394,44 @@ impl Fetcher {
         reader: impl Read,
         previous: Option<&Receipt>,
     ) -> Result<Outcome, Error> {
+        self.accept_shared(root, feed, reader, previous)
+    }
+    pub(crate) fn accept_shared(
+        &self,
+        root: &Root,
+        feed: FeedName,
+        reader: impl Read,
+        previous: Option<&Receipt>,
+    ) -> Result<Outcome, Error> {
+        let prior = Prior::load(root, feed, previous, self.request_digest(""))?;
+        self.accept_local(root, feed, reader, prior, None)
+    }
+    pub(crate) fn accept_component(
+        &self,
+        root: &Root,
+        feed: FeedName,
+        reader: impl Read,
+        last_modified: Option<u64>,
+    ) -> Result<Outcome, Error> {
+        self.accept_local(root, feed, reader, Prior::default(), last_modified)
+    }
+    fn accept_local(
+        &self,
+        root: &Root,
+        feed: FeedName,
+        reader: impl Read,
+        prior: Prior<'_>,
+        last_modified: Option<u64>,
+    ) -> Result<Outcome, Error> {
         self.accept_inner(
             root,
             feed,
-            previous,
+            prior,
             Acquired {
                 reader,
                 reader_error: Error::Io,
                 fetched_at: unix_now()?,
-                last_modified: None,
+                last_modified,
                 started: Instant::now(),
             },
             unix_now,
@@ -296,9 +440,9 @@ impl Fetcher {
     }
     fn accept_inner(
         &self,
-        root: &mut Root,
+        root: &Root,
         feed: FeedName,
-        previous: Option<&Receipt>,
+        prior: Prior<'_>,
         mut acquired: Acquired<impl Read>,
         mut now: impl FnMut() -> Result<u64, Error>,
         mut checkpoint: impl FnMut(Point) -> io::Result<()>,
@@ -310,13 +454,6 @@ impl Fetcher {
         let staging_path = root.path().join("spool/fetch").join(feed.as_str());
         if exists(&staging_path)? {
             return Err(Error::StaleStaging);
-        }
-        if let Some(previous) = previous {
-            if acquired.fetched_at <= u64::from(previous.stamp) {
-                return Ok(Outcome::ClockDeferred {
-                    previous_stamp: previous.stamp,
-                });
-            }
         }
         let mut staging = Staging::create(staging_path)?;
         let result = (|| {
@@ -341,19 +478,20 @@ impl Fetcher {
                 hash.update(&buffer[..length]);
             }
             let hash = crate::hash::hex(&hash.finalize());
-            if previous.is_some_and(|p| p.hash == hash) {
+            if prior.unchanged(&hash) {
+                prior.refresh(acquired.last_modified)?;
                 return Ok(Outcome::Unchanged);
             }
             let clock = now()?;
             let stamp = match select_stamp(
                 acquired.last_modified.unwrap_or(acquired.fetched_at),
-                previous.map(|p| p.stamp),
+                prior.previous.map(|p| p.stamp),
                 clock,
             )? {
                 Some(stamp) => stamp,
                 None => {
                     return Ok(Outcome::ClockDeferred {
-                        previous_stamp: previous.expect("only prior stamp can defer").stamp,
+                        previous_stamp: prior.previous.expect("only prior stamp can defer").stamp,
                     })
                 }
             };
@@ -367,7 +505,14 @@ impl Fetcher {
                 last_modified: acquired.last_modified,
             };
             let mut record = create_file(&staging.path.join("receipt.json"))?;
-            serde_json::to_writer(&mut record, &receipt).map_err(io::Error::other)?;
+            serde_json::to_writer(
+                &mut record,
+                &Accepted {
+                    receipt: receipt.clone(),
+                    policy: self.policy.clone(),
+                },
+            )
+            .map_err(io::Error::other)?;
             record.write_all(b"\n")?;
             record.sync_all()?;
             drop(record);
@@ -378,6 +523,7 @@ impl Fetcher {
             if exists(&inbox)? {
                 return Err(Error::PendingInbox);
             }
+            prior.stage(&receipt)?;
             fs::rename(&staging.path, &inbox)?;
             staging.published = true;
             checkpoint(Point::Renamed).map_err(Error::PublicationUncertain)?;

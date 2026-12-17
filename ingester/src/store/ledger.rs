@@ -106,7 +106,7 @@ pub(super) fn apply(directory: &Path, staging: &Path, append: &Append) -> io::Re
     checkpoint(&format!("ledger.{}", append.name));
     Ok(())
 }
-pub(super) fn digest(path: &Path) -> io::Result<(u64, String)> {
+pub(crate) fn digest(path: &Path) -> io::Result<(u64, String)> {
     let mut file = File::open(path)?;
     let mut h = Sha256::new();
     let mut length = 0;

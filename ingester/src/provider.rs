@@ -122,12 +122,14 @@ fn invalid(reason: &'static str) -> io::Error {
 }
 
 mod build;
+mod bundle;
 
 mod publish;
 pub use publish::{current, open, Manifest, Metadata, Reader};
 pub use records::Label;
 
 mod acquisition;
+pub(crate) use acquisition::matches_source;
 pub use acquisition::{import_files, ingest, Error, Outcome};
 mod recovery;
 pub use recovery::recover;

@@ -64,11 +64,7 @@ fn receipt(parent: &FeedState, minutes: u64) -> Receipt {
         last_modified: None,
     }
 }
-pub(super) fn build(
-    root: &mut Root,
-    parent: FeedName,
-    diagnostics: &mut impl Write,
-) -> io::Result<()> {
+pub(crate) fn build(root: &Root, parent: FeedName, diagnostics: &mut impl Write) -> io::Result<()> {
     let Some(parent_state) = state(root, parent)? else {
         return Ok(());
     };

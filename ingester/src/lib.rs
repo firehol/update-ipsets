@@ -2,6 +2,7 @@
 #![deny(unsafe_code)]
 pub mod acquire;
 pub mod catalog;
+pub mod daemon;
 pub mod extract;
 mod extract_legacy;
 pub mod fetch;

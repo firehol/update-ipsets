@@ -100,6 +100,12 @@ fn legacy_pending_updates_keep_their_original_policy() {
             assert_eq!(ranges(&root, "testfeed"), expected);
             let state = state(&root, feed()).unwrap().unwrap();
             assert_eq!(state.policy_version, 0);
+            let accepted = crate::fetch::Fetcher::for_source(&config())
+                .unwrap()
+                .accept(&mut root, feed(), body.as_bytes(), Some(&state.receipt))
+                .unwrap();
+            assert_eq!(accepted, crate::fetch::Outcome::Unchanged);
+            assert!(!paths.inbox.exists());
             assert_eq!(state.filtered, FilterCounts::default());
             let saved_state = fs::read(paths.dir.join("feed.json")).unwrap();
             let saved_history = fs::read(paths.dir.join("history.csv")).unwrap();
@@ -766,4 +772,18 @@ fn cached_catalog_matches_c() {
     println!(
         "C final-set comparison: checked={checked}, missing={missing}, c_rejected={c_rejected}, dns_rejected={dns_rejected}"
     );
+}
+
+#[test]
+fn bare_inbox_replay_preserves_accepted_policy() {
+    let f = Fixture::new();
+    let mut root = Root::open(&f.0).unwrap();
+    let mut original = config();
+    original.history.clear();
+    crate::fetch::Fetcher::for_source(&original)
+        .unwrap()
+        .accept(&mut root, feed(), &b"192.0.2.1\n"[..], None)
+        .unwrap();
+    recover(&mut root, &catalog(), &mut io::sink()).unwrap();
+    assert!(state(&root, feed()).unwrap().unwrap().history.is_empty());
 }

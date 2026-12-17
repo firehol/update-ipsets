@@ -59,6 +59,8 @@ struct Acquisition {
     kind: String,
     inputs: Vec<Input>,
     attributes: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    requests: Vec<String>,
 }
 fn now() -> io::Result<u64> {
     SystemTime::now()
@@ -207,7 +209,7 @@ fn run_inner(
     if local.is_some_and(|p| p.len() != configured.len()) {
         return Err(super::invalid("provider component count mismatch").into());
     }
-    let plan = Acquisition {
+    let mut plan = Acquisition {
         schema: 1,
         kind: if source.roles.iter().any(|r| r == "asn") {
             "asn"
@@ -223,9 +225,10 @@ fn run_inner(
             })
             .collect(),
         attributes: source.attributes.clone(),
+        requests: Vec::new(),
     };
     validate_plan(&plan).map_err(|_| super::invalid("invalid provider acquisition settings"))?;
-    let mut locks = lock_components(&dir, plan.inputs.len())?;
+    let locks = lock_components(&dir, plan.inputs.len())?;
     for lock in &locks {
         if lock.path().join("spool/inbox/body").try_exists()?
             || lock.path().join("spool/fetch/body").try_exists()?
@@ -235,9 +238,13 @@ fn run_inner(
     }
     files::remove(&dir.join("settled.json"))?;
     files::json(&dir.join("acquisition.json"), &plan)?;
+    let settings = settings_hash(root, name, &plan.kind, &plan.inputs)?;
+    let compatible = prior
+        .as_ref()
+        .filter(|m| m.settings_hash == settings && m.kind == plan.kind);
     let mut receipts = Vec::new();
     for (i, input) in plan.inputs.iter().enumerate() {
-        let subroot = &mut locks[i];
+        let subroot = &locks[i];
         let options = Source {
             attributes: plan.attributes.clone(),
             ..Source::default()
@@ -245,14 +252,36 @@ fn run_inner(
         let feed = FeedName::new("body").unwrap();
         let outcome = if let Some(paths) = local {
             let fetcher = Fetcher::for_source(&options).map_err(|_| Error::Unavailable)?;
-            fetcher.accept(subroot, feed, File::open(&paths[i])?, None)
+            fetcher.accept_component(subroot, feed, File::open(&paths[i])?, None)
         } else {
             let started = Instant::now();
             let url = resolve(input)?;
             let remaining = Duration::from_secs(300).saturating_sub(started.elapsed());
             let fetcher = Fetcher::for_source_with_timeout(&options, remaining)
                 .map_err(|_| Error::Unavailable)?;
-            fetcher.fetch(subroot, feed, &url, None)
+            let request = fetcher.request_digest(&url);
+            let validator = match compatible {
+                Some(m) if m.inputs.get(i).is_some_and(|c| &c.input == input) => {
+                    super::bundle::validator(root, name, m, i, &request)?
+                }
+                _ => None,
+            };
+            // Persist only the digest before accepting a body. A complete
+            // interrupted acquisition can then replay without URL resolution.
+            plan.requests.push(request);
+            files::json(&dir.join("acquisition.json"), &plan)?;
+            match fetcher.fetch_component(
+                subroot,
+                feed,
+                &url,
+                validator.as_ref().map(|(_, date)| *date),
+            ) {
+                Ok(fetch::Outcome::Unchanged) => {
+                    let (file, modified) = validator.ok_or(Error::Unavailable)?;
+                    fetcher.accept_component(subroot, feed, File::open(file)?, Some(modified))
+                }
+                other => other,
+            }
         };
         match outcome {
             Ok(fetch::Outcome::Accepted { receipt, .. }) => receipts.push(receipt),
@@ -264,7 +293,13 @@ fn run_inner(
             Err(_) => return Err(Error::Unavailable),
         }
     }
-    publish_acquired(root, name, plan, &receipts)
+    let result = publish_acquired(root, name, plan, &receipts)?;
+    if !matches!(result, Outcome::ClockDeferred(_)) {
+        for lock in &locks {
+            clear_component(lock)?;
+        }
+    }
+    Ok(result)
 }
 fn publish_acquired(
     root: &mut Root,
@@ -298,10 +333,15 @@ fn status(root: &Root, name: FeedName, state: &str, clock: u64) -> io::Result<()
     let state_dir = directory(root.path(), "state")?;
     let providers = directory(&state_dir, "providers")?;
     let dir = directory(&providers, name.as_str())?;
-    let selected = publish::current(root, name)?.map(|m| serde_json::json!({
-        "generation":m.generation, "stamp":m.stamp, "age_seconds":clock.saturating_sub(u64::from(m.stamp)),
-        "ipv4":m.ipv4,"ipv6":m.ipv6,
-    }));
+    let selected = if let Some(m) = publish::current(root, name)? {
+        Some(serde_json::json!({
+            "stats":super::bundle::stats(root,name,&m)?,
+            "generation":m.generation, "stamp":m.stamp, "age_seconds":clock.saturating_sub(u64::from(m.stamp)),
+            "ipv4":m.ipv4,"ipv6":m.ipv6,
+        }))
+    } else {
+        None
+    };
     files::json(
         &dir.join("attempt.json"),
         &serde_json::json!({"last_attempt":clock,"status":state,"selected":selected}),
@@ -326,7 +366,11 @@ fn read_plan(dir: &Path) -> io::Result<Acquisition> {
     Ok(plan)
 }
 fn validate_plan(plan: &Acquisition) -> io::Result<()> {
-    if plan.schema != 1 || plan.inputs.is_empty() || !matches!(plan.kind.as_str(), "asn" | "geoip")
+    if plan.schema != 1
+        || plan.requests.len() > plan.inputs.len()
+        || !plan.requests.iter().all(|s| publish::digest_name(s))
+        || plan.inputs.is_empty()
+        || !matches!(plan.kind.as_str(), "asn" | "geoip")
     {
         return Err(io::Error::other("invalid provider acquisition journal"));
     }
@@ -354,6 +398,13 @@ pub(super) fn settings_hash(
     Ok(crate::hash::hex(&Sha256::digest(
         serde_json::to_vec(&plan.attributes).map_err(io::Error::other)?,
     )))
+}
+pub(super) fn requests(root: &Root, name: FeedName, m: &Manifest) -> io::Result<Vec<String>> {
+    let plan = read_plan(&input_dir(root, name))?;
+    if !plan.requests.is_empty() && plan.requests.len() != m.inputs.len() {
+        return Err(io::Error::other("incomplete provider request identities"));
+    }
+    Ok(plan.requests)
 }
 fn check_settings(root: &Root, name: FeedName, m: &Manifest) -> io::Result<()> {
     publish::valid_manifest(name, m)?;
@@ -561,4 +612,23 @@ fn discovery_rejects_overrun_and_nonrelative_paths() {
             Err(Error::Unavailable)
         ));
     }
+}
+
+pub(crate) fn matches_source(m: &Manifest, source: &Source) -> io::Result<bool> {
+    let configured = inputs(source)?;
+    let kind = if source.roles.iter().any(|r| r == "asn") {
+        "asn"
+    } else {
+        "geoip"
+    };
+    Ok(m.kind == kind
+        && m.settings_hash
+            == crate::hash::hex(&Sha256::digest(
+                serde_json::to_vec(&source.attributes).map_err(io::Error::other)?,
+            ))
+        && configured.len() == m.inputs.len()
+        && configured
+            .iter()
+            .zip(&m.inputs)
+            .all(|(input, c)| input == &c.input))
 }

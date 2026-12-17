@@ -13,6 +13,7 @@ use std::{
     path::Path,
 };
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn accept(
     root: &mut Root,
     parent: FeedName,
@@ -21,7 +22,8 @@ pub(crate) fn accept(
     parts: &[String],
     previous: Option<&Receipt>,
     fetcher: &Fetcher,
-) -> io::Result<Outcome> {
+    scheduled: bool,
+) -> std::result::Result<Outcome, crate::acquire::Error> {
     let state = layout::directory(root.path(), "state")?;
     let artifacts = layout::directory(&state, "artifacts")?;
     let parent_dir = layout::directory(&artifacts, parent.as_str())?;
@@ -46,11 +48,11 @@ pub(crate) fn accept(
         if result.publication.publication != PublicationStatus::Published
             || result.cleanup_state() != publication::CleanupState::Clean
         {
-            return Err(io::Error::other(
+            return Err(crate::acquire::Error::Artifact(io::Error::other(
                 "artifact input publication requires recovery",
-            ));
+            )));
         }
-        if index == 0 && source.warnings != 0 {
+        if !scheduled && index == 0 && source.warnings != 0 {
             crate::log::line(
                 &mut io::stderr().lock(),
                 format_args!(
@@ -107,9 +109,9 @@ pub(crate) fn accept(
         if result.publication.publication != PublicationStatus::Published
             || result.cleanup_state() != publication::CleanupState::Clean
         {
-            return Err(io::Error::other(
+            return Err(crate::acquire::Error::Artifact(io::Error::other(
                 "artifact result publication requires recovery",
-            ));
+            )));
         }
     }
     let reader = sdk::check(ImmutableReader::open(&result_path))?;
@@ -124,7 +126,7 @@ pub(crate) fn accept(
             },
             previous,
         )
-        .map_err(io::Error::other)
+        .map_err(Into::into)
 }
 fn policy(path: &Path) -> io::Result<PublicationPolicy> {
     Ok(if path.try_exists()? {
@@ -242,7 +244,10 @@ mod tests {
             let child = FeedName::new("child").unwrap();
             let parts: Vec<String> = parts.into_iter().map(str::to_owned).collect();
             let fetcher = Fetcher::for_source(&Source::default()).unwrap();
-            accept(&mut root, parent, child, &raw, &parts, None, &fetcher).unwrap();
+            accept(
+                &mut root, parent, child, &raw, &parts, None, &fetcher, false,
+            )
+            .unwrap();
             let reader =
                 ImmutableReader::open(root.path().join("state/artifacts/parent/work/result.v4"))
                     .unwrap();
@@ -273,7 +278,7 @@ mod tests {
         };
         let fetcher = Fetcher::for_source(&source).unwrap();
         assert!(matches!(
-            accept(&mut root, parent, child, &raw, &parts, None, &fetcher).unwrap(),
+            accept(&mut root, parent, child, &raw, &parts, None, &fetcher, false).unwrap(),
             Outcome::Accepted { .. }
         ));
         let state = store::apply(&mut root, child, &source, &mut io::sink()).unwrap();
@@ -288,7 +293,8 @@ mod tests {
                 &raw,
                 &parts,
                 Some(&state.receipt),
-                &fetcher
+                &fetcher,
+                false
             )
             .unwrap(),
             Outcome::Unchanged
@@ -296,7 +302,7 @@ mod tests {
         std::fs::write(&raw, b"!0.0.0.0/0\n:17:\n1.2.3.4\n").unwrap();
         let empty = FeedName::new("empty").unwrap();
         assert!(matches!(
-            accept(&mut root, parent, empty, &raw, &parts, None, &fetcher).unwrap(),
+            accept(&mut root, parent, empty, &raw, &parts, None, &fetcher, false).unwrap(),
             Outcome::Accepted { .. }
         ));
         let state = store::apply(&mut root, empty, &source, &mut io::sink()).unwrap();

@@ -12,6 +12,7 @@ use std::{
 
 mod job;
 mod manager;
+mod round;
 
 struct CachedFailure {
     message: String,
@@ -22,8 +23,15 @@ struct CachedFailure {
 #[derive(Default)]
 pub struct Session {
     parents: BTreeMap<FeedName, Result<PathBuf, CachedFailure>>,
+    round: Option<round::Round>,
 }
 impl Session {
+    pub(crate) fn parent(source: &Source) -> io::Result<Option<FeedName>> {
+        artifact_url(source)
+            .map(|url| reference(url).map(|(parent, _)| parent))
+            .transpose()
+    }
+
     pub fn fetch(
         &mut self,
         root: &mut Root,
@@ -32,10 +40,7 @@ impl Session {
         source: &Source,
         previous: Option<&Receipt>,
     ) -> Result<Outcome, Error> {
-        let Some(url) = source.url.as_deref().filter(|u| {
-            u.get(..11)
-                .is_some_and(|s| s.eq_ignore_ascii_case("artifact://"))
-        }) else {
+        let Some(url) = artifact_url(source) else {
             return super::fetch(root, feed, source, previous);
         };
         if source
@@ -50,19 +55,8 @@ impl Session {
             .artifacts
             .get(&parent)
             .ok_or(Error::UnsupportedInput)?;
-        let raw = self.parents.entry(parent).or_insert_with(|| {
-            download(root, parent, definition).map_err(|e| CachedFailure {
-                fatal: e.requires_recovery(),
-                message: e.to_string(),
-            })
-        });
-        let raw = raw.as_ref().map_err(|e| {
-            if e.fatal {
-                Error::Artifact(io::Error::other(e.message.clone()))
-            } else {
-                Error::ArtifactUnavailable(e.message.clone())
-            }
-        })?;
+        let scheduled = self.round.is_some();
+        let raw = self.raw(parent, definition, || download(root, parent, definition))?;
         store::artifact::accept(
             root,
             parent,
@@ -71,9 +65,47 @@ impl Session {
             &parts,
             previous,
             &Fetcher::for_source(source)?,
+            scheduled,
         )
-        .map_err(Error::Artifact)
     }
+
+    fn raw(
+        &mut self,
+        parent: FeedName,
+        definition: &Artifact,
+        transfer: impl FnOnce() -> Result<PathBuf, Error>,
+    ) -> Result<&Path, Error> {
+        if let Some(round) = &self.round {
+            round.check(parent, definition)?;
+        }
+        let raw = self.parents.entry(parent).or_insert_with(|| {
+            transfer()
+                .and_then(|path| {
+                    if let Some(round) = &self.round {
+                        round.begin(&path)?;
+                    }
+                    Ok(path)
+                })
+                .map_err(|e| CachedFailure {
+                    fatal: e.requires_recovery(),
+                    message: e.to_string(),
+                })
+        });
+        let raw = raw.as_ref().map_err(|e| {
+            if e.fatal {
+                Error::Artifact(io::Error::other(e.message.clone()))
+            } else {
+                Error::ArtifactUnavailable(e.message.clone())
+            }
+        })?;
+        Ok(raw)
+    }
+}
+fn artifact_url(source: &Source) -> Option<&str> {
+    source.url.as_deref().filter(|u| {
+        u.get(..11)
+            .is_some_and(|s| s.eq_ignore_ascii_case("artifact://"))
+    })
 }
 fn reference(url: &str) -> io::Result<(FeedName, Vec<String>)> {
     let (target, query) = url[11..]
@@ -141,8 +173,7 @@ fn download(root: &Root, parent: FeedName, config: &Artifact) -> Result<PathBuf,
         .to_str()
         .filter(|s| !s.contains(['\n', '\r', '\0']))
         .ok_or(Error::UnsupportedInput)?;
-    let directory = layout::directory(&root.path().join("spool"), "artifacts")?;
-    let directory = layout::directory(&directory, parent.as_str())?;
+    let directory = spool(root, parent)?;
     transfer(
         Path::new("rsync"),
         url,
@@ -152,6 +183,17 @@ fn download(root: &Root, parent: FeedName, config: &Artifact) -> Result<PathBuf,
         Duration::from_secs(300),
     )
 }
+fn spool(root: &Root, parent: FeedName) -> io::Result<PathBuf> {
+    let directory = layout::directory(&root.path().join("spool"), "artifacts")?;
+    layout::directory(&directory, parent.as_str())
+}
+fn body_limit(limit: u64) -> u64 {
+    if limit == 0 {
+        256 * 1024 * 1024
+    } else {
+        limit
+    }
+}
 fn transfer(
     program: &Path,
     url: &str,
@@ -160,7 +202,7 @@ fn transfer(
     limit: u64,
     timeout: Duration,
 ) -> Result<PathBuf, Error> {
-    let limit = if limit == 0 { 256 * 1024 * 1024 } else { limit };
+    let limit = body_limit(limit);
     let url = url.trim_end_matches('/');
     let url = if url.ends_with("/buildzone") {
         url.to_owned()

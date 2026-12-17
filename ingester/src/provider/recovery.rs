@@ -192,13 +192,20 @@ pub(super) fn finish(root: &Root, name: FeedName) -> io::Result<()> {
     if actual.manifest != expected {
         return Err(io::Error::other("completed provider identity mismatch"));
     }
-    if apply.join("intent.json").try_exists()?
-        && files::read_json::<Intent>(&apply.join("intent.json"))?.manifest != expected
-    {
+    let intent = apply
+        .join("intent.json")
+        .try_exists()?
+        .then(|| files::read_json::<Intent>(&apply.join("intent.json")))
+        .transpose()?;
+    if intent.as_ref().is_some_and(|i| i.manifest != expected) {
         return Err(io::Error::other("completed provider intent mismatch"));
     }
+    super::bundle::verify(root, name, &expected)?;
     sync_dir(apply.parent().unwrap())?;
     acquisition::settled(root, name, &expected, "success")?;
+    if let Some(i) = intent {
+        super::bundle::retire(root, name, &i)?;
+    }
     cleanup(root, name, "done.json")
 }
 fn quarantine_key(m: &Manifest) -> io::Result<String> {
@@ -210,7 +217,7 @@ fn quarantine_key(m: &Manifest) -> io::Result<String> {
 
 pub(super) fn check_settlement(root: &Root, name: FeedName, m: &Manifest) -> io::Result<()> {
     if publish::open(root, name)?.is_some_and(|reader| reader.manifest == *m) {
-        return Ok(());
+        return super::bundle::verify(root, name, m);
     }
     let archive = root
         .path()

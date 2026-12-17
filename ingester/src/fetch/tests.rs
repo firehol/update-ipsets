@@ -119,7 +119,14 @@ fn previous() -> Receipt {
     }
 }
 fn fetch(root: &mut Root, server: &Server, prev: Option<&Receipt>) -> Result<Outcome, Error> {
-    Fetcher::new().fetch_inner(root, feed(), &server.url, prev, || Ok(200), |_| Ok(()))
+    Fetcher::new().fetch_inner(
+        root,
+        feed(),
+        &server.url,
+        Prior::matched(prev),
+        || Ok(200),
+        |_| Ok(()),
+    )
 }
 #[test]
 fn accepts_durable_pair_and_preserves_upstream_validator() {
@@ -167,17 +174,17 @@ fn timestamps_cover_clamping_deferral_and_overflow() {
         Err(Error::InvalidClock)
     ));
     let f = Fixture::new();
-    let mut root = f.root();
+    let root = f.root();
     let p = Receipt {
         stamp: 200,
         ..previous()
     };
     assert!(matches!(
         Fetcher::new().fetch_inner(
-            &mut root,
+            &root,
             feed(),
             "http://127.0.0.1:1",
-            Some(&p),
+            Prior::matched(Some(&p)),
             || Ok(200),
             |_| Ok(())
         ),
@@ -200,15 +207,15 @@ fn fallback_time_future_header_and_clock_rollback() {
         assert_eq!(receipt.stamp, 200);
     }
     let f = Fixture::new();
-    let mut root = f.root();
+    let root = f.root();
     let server = Server::fixed(200, "", b"x");
     let mut times = [200, 90].into_iter();
     assert!(matches!(
         Fetcher::new().fetch_inner(
-            &mut root,
+            &root,
             feed(),
             &server.url,
-            Some(&previous()),
+            Prior::matched(Some(&previous())),
             || Ok(times.next().unwrap()),
             |_| Ok(())
         ),
@@ -219,7 +226,7 @@ fn fallback_time_future_header_and_clock_rollback() {
 }
 #[test]
 fn unchanged_status_hash_and_http_failures() {
-    for (status, expected) in [(304, 0), (503, 1)] {
+    for (status, expected) in [(304, 0), (206, 1), (503, 1)] {
         let f = Fixture::new();
         let mut root = f.root();
         let server = Server::fixed(status, "", b"");
@@ -227,7 +234,7 @@ fn unchanged_status_hash_and_http_failures() {
         if expected == 0 {
             assert_eq!(result.unwrap(), Outcome::Unchanged);
         } else {
-            assert!(matches!(result, Err(Error::Http(503))));
+            assert!(matches!(result, Err(Error::Http(code)) if code == status));
         }
         assert!(!f.0.join("spool/inbox/test_feed").exists());
     }
@@ -253,13 +260,13 @@ fn unchanged_status_hash_and_http_failures() {
 fn size_boundary_and_truncated_body() {
     for size in [8, 9] {
         let f = Fixture::new();
-        let mut root = f.root();
+        let root = f.root();
         let server = Server::fixed(200, "", &vec![b'x'; size]);
         let result = Fetcher::with_limits(8, TIMEOUT).fetch_inner(
-            &mut root,
+            &root,
             feed(),
             &server.url,
-            None,
+            Prior::matched(None),
             || Ok(200),
             |_| Ok(()),
         );
@@ -320,13 +327,13 @@ fn publication_faults_preserve_complete_inbox_after_rename() {
         Point::ParentsSynced,
     ] {
         let f = Fixture::new();
-        let mut root = f.root();
+        let root = f.root();
         let server = Server::fixed(200, "", b"body");
         let result = Fetcher::new().fetch_inner(
-            &mut root,
+            &root,
             feed(),
             &server.url,
-            None,
+            Prior::matched(None),
             || Ok(200),
             |p| {
                 if p == point {
@@ -369,16 +376,16 @@ fn root_lock_and_stale_staging_are_preserved() {
 #[test]
 fn timeout_does_not_accept_body() {
     let f = Fixture::new();
-    let mut root = f.root();
+    let root = f.root();
     let server = Server::new(|_| {
         thread::park_timeout(Duration::from_millis(100));
         b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx".to_vec()
     });
     let result = Fetcher::with_limits(8, Duration::from_millis(10)).fetch_inner(
-        &mut root,
+        &root,
         feed(),
         &server.url,
-        None,
+        Prior::matched(None),
         || Ok(200),
         |_| Ok(()),
     );
@@ -392,17 +399,17 @@ fn timeout_does_not_accept_body() {
 #[test]
 fn decoded_gzip_body_is_subject_to_size_limit() {
     let f = Fixture::new();
-    let mut root = f.root();
+    let root = f.root();
     let compressed = [
         31, 139, 8, 0, 0, 0, 0, 0, 2, 3, 51, 52, 50, 54, 49, 53, 51, 183, 176, 4, 0, 38, 57, 244,
         203, 9, 0, 0, 0,
     ];
     let server = Server::fixed(200, "Content-Encoding: gzip\r\n", &compressed);
     let result = Fetcher::with_limits(8, TIMEOUT).fetch_inner(
-        &mut root,
+        &root,
         feed(),
         &server.url,
-        None,
+        Prior::matched(None),
         || Ok(200),
         |_| Ok(()),
     );
@@ -412,16 +419,16 @@ fn decoded_gzip_body_is_subject_to_size_limit() {
 #[test]
 fn invalid_persisted_validator_is_an_error_not_a_panic() {
     let f = Fixture::new();
-    let mut root = f.root();
+    let root = f.root();
     let prev = Receipt {
         last_modified: Some(u64::MAX),
         ..previous()
     };
     let result = Fetcher::new().fetch_inner(
-        &mut root,
+        &root,
         feed(),
         "http://127.0.0.1:1",
-        Some(&prev),
+        Prior::matched(Some(&prev)),
         || Ok(200),
         |_| Ok(()),
     );
@@ -431,7 +438,7 @@ fn invalid_persisted_validator_is_an_error_not_a_panic() {
 #[test]
 fn configured_request_options_preserve_reference_precedence() {
     let fixture = Fixture::new();
-    let mut root = fixture.root();
+    let root = fixture.root();
     let server = Server::fixed(200, "", b"1.2.3.4\n");
     let source=crate::catalog::Source {
         attributes:std::collections::BTreeMap::from([
@@ -444,10 +451,10 @@ fn configured_request_options_preserve_reference_precedence() {
     assert!(matches!(
         fetcher
             .fetch_inner(
-                &mut root,
+                &root,
                 feed(),
                 &server.url,
-                Some(&previous()),
+                Prior::matched(Some(&previous())),
                 || Ok(200),
                 |_| Ok(())
             )
@@ -481,6 +488,11 @@ fn static_sources_use_the_same_durable_acceptance_path() {
     let other = Fixture::new();
     let mut root = other.root();
     receipt.stamp = 100;
+    let digest = Fetcher::for_source(&source).unwrap().request_digest("");
+    Prior::load(&root, feed(), None, digest)
+        .unwrap()
+        .stage(&receipt)
+        .unwrap();
     assert_eq!(
         crate::acquire::fetch(&mut root, feed(), &source, Some(&receipt)).unwrap(),
         Outcome::Unchanged
@@ -514,4 +526,165 @@ fn local_reader_errors_remain_storage_failures() {
         .unwrap_err();
     assert!(matches!(error, Error::Io(_)));
     assert!(error.requires_recovery());
+}
+
+#[test]
+fn unchanged_body_refreshes_or_clears_validator_across_restarts() {
+    let fixture = Fixture::new();
+    let calls = AtomicU64::new(0);
+    let server = Server::new(move |_| {
+        let header = match calls.fetch_add(1, Ordering::Relaxed) {
+            0 => "Last-Modified: Thu, 01 Jan 1970 00:01:00 GMT\r\n",
+            1 => "Last-Modified: Thu, 01 Jan 1970 00:02:00 GMT\r\n",
+            2 | 4 => return b"HTTP/1.1 304 Test\r\nConnection: close\r\n\r\n".to_vec(),
+            _ => "",
+        };
+        format!("HTTP/1.1 200 Test\r\n{header}Content-Length: 4\r\nConnection: close\r\n\r\nsame")
+            .into_bytes()
+    });
+    let source = crate::catalog::Source {
+        url: Some(format!("{}/private-path", server.url)),
+        ..Default::default()
+    };
+    let Outcome::Accepted { inbox, receipt } =
+        crate::acquire::fetch(&mut fixture.root(), feed(), &source, None).unwrap()
+    else {
+        panic!("expected new body")
+    };
+    fs::rename(inbox, fixture.0.join("applied")).unwrap();
+    assert_eq!(receipt.last_modified, Some(60));
+    for _ in 0..3 {
+        assert_eq!(
+            crate::acquire::fetch(&mut fixture.root(), feed(), &source, Some(&receipt)).unwrap(),
+            Outcome::Unchanged
+        );
+    }
+    assert!(matches!(
+        crate::acquire::fetch(&mut fixture.root(), feed(), &source, Some(&receipt)),
+        Err(crate::acquire::Error::Fetch(Error::UnexpectedNotModified))
+    ));
+    let requests = server.requests.lock().unwrap();
+    for (request, expected) in requests.iter().zip([
+        None,
+        Some("00:01:00"),
+        Some("00:02:00"),
+        Some("00:02:00"),
+        None,
+    ]) {
+        let request = request.to_ascii_lowercase();
+        assert_eq!(request.contains("if-modified-since:"), expected.is_some());
+        if let Some(time) = expected {
+            assert!(request.contains(time));
+        }
+    }
+    let metadata = fs::read_to_string(fixture.0.join("spool/validators/test_feed.json")).unwrap();
+    assert!(!metadata.contains("private-path"));
+    assert!(!metadata.contains(&server.url));
+}
+
+#[test]
+fn changed_identity_requires_reinterpretation_without_resetting_stamp() {
+    let fixture = Fixture::new();
+    let root = fixture.root();
+    let server = Server::fixed(
+        200,
+        "Last-Modified: Thu, 01 Jan 1970 00:01:00 GMT\r\n",
+        b"same",
+    );
+    let mut source = crate::catalog::Source {
+        url: Some(server.url.clone()),
+        ..Default::default()
+    };
+    let mut previous = None;
+    for i in 0..4 {
+        match i {
+            1 => source.url = Some(format!("{}/other", server.url)),
+            2 => source.processor.push(crate::catalog::ProcessorStep {
+                name: "remove_comments".into(),
+                args: Default::default(),
+            }),
+            3 => source.history.push(1440),
+            _ => {}
+        }
+        let Outcome::Accepted { inbox, receipt } =
+            crate::acquire::fetch_scheduled(&root, feed(), &source, previous.as_ref()).unwrap()
+        else {
+            panic!("unchanged shortcut on configuration change")
+        };
+        fs::rename(inbox, fixture.0.join(format!("applied-{i}"))).unwrap();
+        assert_eq!(receipt.stamp, 60 + i);
+        previous = Some(receipt);
+    }
+    for request in server.requests.lock().unwrap().iter() {
+        assert!(!request.to_ascii_lowercase().contains("if-modified-since:"));
+    }
+}
+
+#[test]
+fn validator_requires_matching_applied_receipt_even_after_rejection() {
+    let fixture = Fixture::new();
+    let root = fixture.root();
+    let applied = previous();
+    let candidate = Receipt {
+        stamp: 101,
+        last_modified: Some(90),
+        ..previous()
+    };
+    let lookup = |p| Prior::load(&root, feed(), p, "digest".into()).unwrap();
+    lookup(None).stage(&applied).unwrap();
+    lookup(Some(&applied)).stage(&candidate).unwrap();
+    assert_eq!(lookup(Some(&applied)).last_modified, Some(60));
+    assert_eq!(lookup(Some(&candidate)).last_modified, Some(90));
+    let unrelated = Receipt {
+        hash: "other".into(),
+        ..previous()
+    };
+    let prior = lookup(Some(&unrelated));
+    assert_eq!(prior.last_modified, None);
+    assert!(!prior.unchanged(&unrelated.hash));
+}
+
+#[test]
+fn disabled_or_manual_conditionals_cannot_authorize_304() {
+    let fixture = Fixture::new();
+    let root = fixture.root();
+    let server = Server::fixed(304, "", b"");
+    let source = crate::catalog::Source {
+        attributes: std::collections::BTreeMap::from([
+            ("no_if_modified_since".into(), "true".into()),
+            (
+                "downloader_options".into(),
+                "-H 'If-Modified-Since: custom' -H 'If-None-Match: *'".into(),
+            ),
+        ]),
+        ..Default::default()
+    };
+    let fetcher = Fetcher::for_source(&source).unwrap();
+    assert!(matches!(
+        fetcher.fetch_component(&root, feed(), &server.url, Some(60)),
+        Err(Error::UnexpectedNotModified)
+    ));
+    let request = server.requests.lock().unwrap()[0].to_ascii_lowercase();
+    assert!(!request.contains("if-modified-since:"));
+    assert!(!request.contains("if-none-match:"));
+}
+
+#[test]
+fn redirected_target_never_inherits_a_validator() {
+    let f = Fixture::new();
+    let mut root = f.root();
+    let target = Server::fixed(
+        200,
+        "Last-Modified: Thu, 01 Jan 1970 00:00:50 GMT\r\n",
+        b"new",
+    );
+    let server = Server::fixed(302, &format!("Location: {}/v2\r\n", target.url), b"");
+    let Outcome::Accepted { receipt, .. } = fetch(&mut root, &server, Some(&previous())).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(receipt.last_modified, None);
+    assert!(!target.requests.lock().unwrap()[0]
+        .to_lowercase()
+        .contains("if-modified-since"));
 }

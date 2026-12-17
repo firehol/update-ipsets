@@ -20,7 +20,7 @@ pub(super) struct Job {
 fn error() -> io::Error {
     io::Error::other("artifact staging ownership is invalid")
 }
-fn regular(path: &Path) -> io::Result<bool> {
+pub(super) fn regular(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -49,7 +49,11 @@ impl Job {
     }
     pub fn prepare(parent: &Path, password: &str) -> io::Result<Self> {
         validate_entries(parent, None)?;
-        if regular(&parent.join("transfer.json"))? || regular(&parent.join("transfer.pending"))? {
+        if regular(&parent.join("transfer.json"))?
+            || regular(&parent.join("transfer.pending"))?
+            || regular(&parent.join("fanout.json"))?
+            || regular(&parent.join("fanout.pending"))?
+        {
             return Err(io::Error::other("artifact recovery is required"));
         }
         let mut random = [0u8; 16];
@@ -122,7 +126,13 @@ fn validate_entries(parent: &Path, job: Option<&Job>) -> io::Result<()> {
         let entry = entry?;
         if matches!(
             entry.file_name().to_str(),
-            Some("buildzone" | "transfer.json" | "transfer.pending")
+            Some(
+                "buildzone"
+                    | "transfer.json"
+                    | "transfer.pending"
+                    | "fanout.json"
+                    | "fanout.pending"
+            )
         ) {
             regular(&entry.path())?;
         } else if job.is_some_and(|j| entry.path() == j.stage()) {
@@ -142,6 +152,8 @@ pub(super) fn recover(parent: &Path) -> io::Result<()> {
     if !regular(&parent.join("transfer.json"))? {
         validate_entries(parent, None)?;
         files::remove(&parent.join("transfer.pending"))?;
+        // A child is never dispatched until the marker rename is durable.
+        files::remove(&parent.join("fanout.pending"))?;
         return Ok(());
     }
     let mut data = Vec::new();

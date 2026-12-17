@@ -1,10 +1,10 @@
 # Experimental v4 ingester
 
 This experimental command supports catalog checking, one-feed ingestion,
-and crash recovery into a new private root. It supports IPv4 sources using
+a catalog pass, scheduled ingestion and crash recovery into a new private root. It supports IPv4 sources using
 processor pipelines and whole-day history windows. ASN and geolocation
 providers have a separate IPv4 and IPv6 import path.
-It does not run a scheduler, import legacy history, or deploy a service.
+Legacy history import and service deployment remain outside this milestone.
 
 Requires Rust 1.89 or newer and a sibling `iprange` checkout containing
 `v4/rust/iprange-livedb` and `v4/rust/iprange-text`. The SDK retains its own
@@ -171,7 +171,61 @@ and download failures can occur before a body exists.
 Allow 100 MiB and 300 seconds per component, 2 GiB decoded per import, 1 MiB per
 text record, and up to 4 GiB of scratch outside SDK builds. Each family build
 allows 1 GiB each for output and workspace. Generation storage is limited to
-16 GiB per provider including reservations. Old generations and unique quarantine
-evidence accumulate. Monitor free space and preserve the whole root on failure.
+16 GiB per provider including reservations. Legacy generations and unique quarantine
+evidence accumulate. A complete schema 2 replacement retires its own previous
+schema 2 generation only after the new selection is durable. Monitor free space and preserve the whole root on failure.
 Run `recover` after interruption. If recovery fails, preserve the journals,
 inboxes and family files for inspection.
+
+
+## Running the daemon in a private root
+
+Build the matching worker as described above. Use an existing private directory
+and a test catalog whose URLs and credentials you control. Starting the daemon
+makes configured downloads immediately when they are due.
+
+```sh
+cargo run --locked --offline -- daemon --config <directory> --root <private-root> --status-bind 127.0.0.1:0
+```
+
+The bind option defaults to the address shown. Only loopback addresses are
+accepted. Read `run/status.json` for the assigned address, then request
+`GET /status` there. Both expose the same snapshot. Anyone able to reach
+that loopback socket can see the feed names and scheduling information.
+JSON events go to stderr. Logging is best effort, with a bounded queue and
+a `dropped_logs` counter. Check the process exit status as well. A failure
+before obtaining the lock cannot update the previous owner's status.
+
+- Compare `updated_at` with wall time for heartbeat age. During active jobs
+  it normally advances every second, otherwise every ten seconds.
+  `progress_at` advances when the scheduler changes state. A growing
+  `overdue_seconds` with an unchanged `progress_at` indicates delayed work.
+  Use an independent process to detect a stale file or missing listener.
+- Inspect `active` and `feeds` for pending work, attempts, successes,
+  consecutive failures and next deadlines. Times are Unix seconds.
+  A null deadline after a successful zero-frequency run means no periodic
+  work. Artifact children share the parent's deadline. Merges are excluded.
+- Changes to the catalog take effect on restart. The daemon requires explicit
+  frequencies in minutes. Success uses the Go scheduling margin. Failures
+  start at one sixteenth of the period rounded up to whole minutes, then
+  double up to the configured period or 30 days. A failed static job retries
+  after one minute. Clock deferral waits for a strictly newer second.
+- SIGINT and SIGTERM stop admission and drain the current group, including
+  its storage work. A running transfer can take its full timeout. An uncertain
+  storage operation stops dispatch. Preserve the root and inspect the failed
+  operation before restarting. Recovery precedes new requests.
+
+A group can download up to four ordinary feeds concurrently. Each completed
+download can be applied while peers are waiting. Providers and artifact
+families run separately. A slow group can delay the next group. Schedules
+live under `state/schedule/`. Leave these records, the request bindings in
+`spool/validators/` and unfinished artifact fan-out markers intact.
+
+Only a matching applied request may authorize an HTTP 304. Custom conditional
+headers are ignored. Redirect targets get an unconditional request. A fresh
+body requires HTTP 200. Unchanged bytes can refresh the validator without
+adding a history row. Providers check every component, verify retained bytes
+before reuse and publish all supplied families together. The selected
+generation contains component downloads, receipts and processed family files.
+Provider statistics in `attempt.json` describe normalized ranges and freshness.
+They are separate from ordinary first-seen membership and numeric history.

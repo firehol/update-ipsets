@@ -65,6 +65,15 @@ pub fn fetch(
     source: &Source,
     previous: Option<&Receipt>,
 ) -> Result<Outcome, Error> {
+    fetch_scheduled(root, feed, source, previous)
+}
+
+pub(crate) fn fetch_scheduled(
+    root: &Root,
+    feed: FeedName,
+    source: &Source,
+    previous: Option<&Receipt>,
+) -> Result<Outcome, Error> {
     if source
         .roles
         .iter()
@@ -85,7 +94,7 @@ pub fn fetch(
         let mut body = source.static_entries.join("\n");
         body.push('\n');
         return fetcher
-            .accept(root, feed, io::Cursor::new(body), previous)
+            .accept_shared(root, feed, io::Cursor::new(body), previous)
             .map_err(Into::into);
     }
     let url = expand(
@@ -96,7 +105,7 @@ pub fn fetch(
         return Err(Error::UnsupportedInput);
     }
     fetcher
-        .fetch(root, feed, &url, previous)
+        .fetch_shared(root, feed, &url, previous)
         .map_err(Into::into)
 }
 pub(crate) fn expand(url: &str, lookup: impl Fn(&str) -> Option<String>) -> Result<String, Error> {

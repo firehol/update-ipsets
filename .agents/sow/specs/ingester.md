@@ -3,9 +3,9 @@
 ## Implemented: catalog checking
 
 The experimental binary is `ingester/`, separate from the Go daemon.
-`update-ipsets-ingester check-catalog --config <directory>` reads only
-`sources/` and `merges/` beneath the supplied root. Both directories are
-required. Hidden entries are skipped; regular `.yaml` and `.yml` files are
+`update-ipsets-ingester check-catalog --config <directory>` reads
+`sources/`, `merges/` and optional `artifacts/` beneath the supplied root.
+The first two directories are required. Hidden entries are skipped; regular `.yaml` and `.yml` files are
 visited recursively, with case-insensitive extensions. YAML symlink files
 are rejected; symlink directories are not traversed.
 
@@ -39,7 +39,7 @@ untouched; all runtime writes target an explicitly supplied new ingester root.
 SDK temporary v4 files are built beside their state destinations and published
 through SDK APIs. The Go daemon remains unchanged.
 
-Both top-level catalog sections are read from every selected YAML file.
+All three top-level catalog sections are read from every selected YAML file.
 Processor numeric and boolean spelling is preserved, including aliases.
 
 ## Implemented: fetch and inbox primitives
@@ -58,14 +58,17 @@ filesystems/platforms return an I/O error rather than claiming durability.
   Gzip content decoding matches the existing HTTP pipeline. Body and hash
   processing are streamed; no full-body memory buffer is allocated.
 - Prior upstream Last-Modified is the conditional HTTP validator. It is
-  independent of the clamped ingestion stamp. 304 requires a prior receipt;
-  other non-2xx statuses fail. Equal SHA-256 bodies return unchanged.
+  independent of the clamped ingestion stamp. 304 requires a matching conditional GET.
+  A fresh body requires HTTP 200. Hash reuse requires a matching request identity.
+  Legacy policy 0 without a binding first requires a full download. An exact
+  hash match preserves M1 membership and establishes the new binding.
 - Missing/invalid Last-Modified uses fetch-start time. Changed bodies get a
   stamp clamped above the previous stamp and at/below the clock sampled
   after downloading. If no valid stamp exists, return ClockDeferred without
   publishing. Unrepresentable SDK timestamps or HTTP dates return an error.
 - A new `spool/fetch/<feed>/` holds `body` and `receipt.json` with hash,
-  stamp, fetched_at and optional upstream last_modified. The receipt carries
+  stamp, fetched_at, optional upstream last_modified and the ordinary processing
+  policy for replay. The receipt carries
   no URL or credentials. Files and directory are synced before renaming the
   whole directory into the unoccupied `spool/inbox/<feed>/`; affected parents
   are synced afterward.
@@ -284,6 +287,43 @@ and attempt.json reports the latest attempt and selected age at that time.
 Component changes and acquisition settings participate in generation identity.
 Replay validates the accepted receipts, both supplied destinations and the
 selection before inbox cleanup. Failed input cannot replace the last complete
-selection. Rejected evidence and earlier generations have no automatic pruning.
+selection. Rejected evidence and legacy generations have no automatic pruning.
 Reserve candidate and serial build workspace capacity against the 16 GiB provider
 generation ceiling. Unknown residue or unresolved SDK publication stops mutation.
+
+## M3 daemon contract
+
+The daemon owns the root lock from recovery through shutdown. It loads a static
+catalog, schedules sources and artifact parents, and rebuilds windows with their
+parents. It schedules no merges. Each due round orders by deadline and name,
+admits at most four independent ordinary acquisitions together and serializes
+all application work. A provider or artifact family runs alone. Failures of
+upstreams and rejected inputs settle independently. Uncertain local writes
+halt further dispatch. SIGINT and SIGTERM drain admitted work.
+
+- `state/schedule/{feeds,artifacts}/<name>.json` records the configuration digest,
+  selected stamps, attempt, outcome, last success, failure count and next deadline.
+  Persist running state before acquisition. Recover inboxes first. Reconcile
+  advanced selections with the request before settling interrupted ordinary work.
+  Changed settings or a different selection invalidate a completed schedule.
+- After success add the configured minutes plus zero through 30 minutes,
+  otherwise the nearest whole minute to one percent capped at ten minutes.
+  Zero means materialize once. Retry at ceil(period / 16) minutes, doubled
+  after each failure up to the period or 43,200 minutes, with a one-minute
+  floor. The Go health classifier is outside this daemon. Clock deferral
+  preserves failure count and uses the previous stamp plus one second.
+- The applied receipt and request digest gate validator and body-hash reuse.
+  Keep both the previous and candidate bindings through rejection. Never
+  forward conditional headers to redirect targets. Persist the interpretation
+  of new ordinary inputs before publishing the inbox. Legacy bare receipts
+  continue to use the supplied catalog.
+- A scheduled buildzone has a verified `fanout.json` marker until the children
+  settle. A parent transfer failure cannot authorize stale bytes. Schema 2
+  providers retain raw components and mappings under a single manifest.
+  A 304 can reuse only verified bytes for that component. Validate predecessor
+  ownership and integrity before replacement. Retire only the journaled
+  schema 2 predecessor after selection, preserving open readers and legacy data.
+- `run/status.json` and loopback GET /status expose the same atomic snapshot.
+  Emit bounded JSON events without request values or diagnostics. Show progress
+  and heartbeat separately, active names, per-feed attempts, deadlines, overdue
+  age and dropped log count. The listener has no control operations.

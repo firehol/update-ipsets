@@ -21,3 +21,4 @@ zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate
 flate2 = "=1.1.11"
 maxminddb = { version = "=0.34.0", features = ["mmap"] }
 tar = "=0.4.47"
+signal-hook = { version = "=0.4.6", default-features = false }

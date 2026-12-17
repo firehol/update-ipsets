@@ -5,11 +5,13 @@ pub use recovery::recover;
 pub(crate) mod artifact;
 pub(crate) mod files;
 mod ledger;
+pub(crate) use ledger::digest;
 mod rejection;
 pub use rejection::is_rejected;
 pub(crate) mod sdk;
 mod source;
 mod windows;
+pub(crate) use windows::build as windows_serial;
 mod workflow;
 use crate::{
     catalog::{ProcessorStep, Source},
@@ -162,6 +164,16 @@ pub fn apply(
     source: &Source,
     diagnostics: &mut impl Write,
 ) -> io::Result<FeedState> {
+    apply_serial(root, feed, source, diagnostics)
+}
+
+// Only the scheduler's writer calls this while workers stage other inboxes.
+pub(crate) fn apply_serial(
+    root: &Root,
+    feed: FeedName,
+    source: &Source,
+    diagnostics: &mut impl Write,
+) -> io::Result<FeedState> {
     validate_source(source)?;
     if state(root, feed)?.is_some_and(|s| s.parent.is_some()) {
         return Err(io::Error::other("source name belongs to a derived feed"));
@@ -175,7 +187,20 @@ pub fn apply(
     let intent = if intent_path.try_exists()? {
         files::read_json(&intent_path)?
     } else {
-        let receipt: Receipt = files::read_json(&paths.inbox.join("receipt.json"))?;
+        let crate::fetch::Accepted { receipt, policy } =
+            files::read_json(&paths.inbox.join("receipt.json"))?;
+        // A crash between inbox publication and the intent must preserve the
+        // interpretation of the accepted input, even if the catalog changed.
+        let policy = policy.unwrap_or_else(|| crate::fetch::Policy {
+            processor: source.processor.clone(),
+            history: source.history.clone(),
+        });
+        validate_source(&Source {
+            processor: policy.processor.clone(),
+            history: policy.history.clone(),
+            ipv: Some("ipv4".into()),
+            ..Default::default()
+        })?;
         if state(root, feed)?.is_some_and(|s| s.receipt.stamp >= receipt.stamp) {
             return Err(io::Error::other("inbox does not advance applied feed"));
         }
@@ -187,8 +212,8 @@ pub fn apply(
                 policy_version: 1,
             },
             receipt,
-            processors: source.processor.clone(),
-            history: source.history.clone(),
+            processors: policy.processor,
+            history: policy.history,
             parent: None,
         };
         files::json(&intent_path, &intent)?;
@@ -197,7 +222,7 @@ pub fn apply(
     apply_intent(root, &paths, &intent, diagnostics)
 }
 fn apply_intent(
-    root: &mut Root,
+    root: &Root,
     paths: &Paths,
     intent: &Intent,
     diagnostics: &mut impl Write,

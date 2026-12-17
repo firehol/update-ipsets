@@ -414,3 +414,14 @@ while subprocess crash tests are running.
   and `INGESTER_PROVIDER_SAMPLES` containing each required `<format>-<family>`
   file (ipv4, ipv6 or both). Run from ingester/ with task-private TMPDIR.
   Measure the prebuilt release test executable separately from compilation.
+
+### Rust daemon
+
+- Run `cargo test --locked --offline --test daemon` under a short private
+  TMPDIR with the matching SDK worker. Use isolated roots and loopback only.
+  Check signal drain, restart after inbox publication, static replacement by
+  one-shot commands, blocked logging, parallel progress and lock conflicts.
+- Run scheduler and monitor unit tests, the supervised artifact checks above
+  and provider replay tests. Check changed validators, redirects, partial
+  responses, mixed component results, held readers and damaged predecessors.
+  Measure the prebuilt process suite separately from compilation.

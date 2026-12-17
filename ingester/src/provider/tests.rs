@@ -430,7 +430,9 @@ fn provider_crash_replay_publishes_whole_generation() {
         "decoded",
         "ipv4.v4",
         "ipv6.v4",
+        "raw",
         "generation",
+        "retiring",
         "manifest",
         "cleanup",
     ] {
@@ -454,13 +456,21 @@ fn provider_crash_replay_publishes_whole_generation() {
         assert_eq!(status.code(), Some(86), "{point}");
         let mut root = Root::open(&f.0).unwrap();
         let observed = current(&root, name).unwrap().unwrap();
-        if !matches!(point, "manifest" | "cleanup") {
+        if !matches!(point, "manifest" | "cleanup" | "retiring") {
             assert_eq!(observed, old, "{point}")
         }
         recover(&mut root).unwrap();
         recover(&mut root).unwrap();
         let reader = open(&root, name).unwrap().unwrap();
         assert_eq!(reader.manifest.stamp, 101, "{point}");
+        bundle::verify(&root, name, &reader.manifest).unwrap();
+        assert_eq!(
+            fs::read_dir(f.0.join("state/providers/test/generations"))
+                .unwrap()
+                .count(),
+            1,
+            "{point}"
+        );
         assert!(reader
             .ipv4
             .unwrap()
@@ -563,7 +573,10 @@ fn stale_intent_cannot_roll_back_a_newer_generation() {
     recovery::finish(&root, name).unwrap();
     crate::store::files::json(
         &f.0.join("state/providers/test/apply/intent.json"),
-        &publish::Intent { manifest: old },
+        &publish::Intent {
+            manifest: old,
+            previous: None,
+        },
     )
     .unwrap();
     assert!(recover(&mut root).is_err());
@@ -598,12 +611,12 @@ fn completed_component_acquisition_replays_without_catalog_or_network() {
     crate::store::files::json(&dir.join("acquisition.json"),&serde_json::json!({"schema":1,"kind":"asn","inputs":source.provider_inputs,"attributes":{}})).unwrap();
     let part = dir.join("component0");
     fs::create_dir(&part).unwrap();
-    let mut component = Root::open(&part).unwrap();
+    let component = Root::open(&part).unwrap();
     let body = f.gzip("input.gz", "1.0.0.0\t1.0.0.9\t64512\tZZ\tOriginal\n");
     crate::fetch::Fetcher::for_source(&Source::default())
         .unwrap()
-        .accept(
-            &mut component,
+        .accept_component(
+            &component,
             FeedName::new("body").unwrap(),
             File::open(body).unwrap(),
             None,

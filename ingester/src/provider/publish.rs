@@ -38,6 +38,8 @@ pub struct Manifest {
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct Intent {
     pub(super) manifest: Manifest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) previous: Option<Manifest>,
 }
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 pub struct Metadata {
@@ -51,7 +53,7 @@ pub struct Reader {
     pub ipv4: Option<ImmutableReader>,
     pub ipv6: Option<ImmutableReader>,
 }
-fn base(root: &Root, name: FeedName) -> PathBuf {
+pub(super) fn base(root: &Root, name: FeedName) -> PathBuf {
     root.path().join("state/providers").join(name.as_str())
 }
 pub fn current(root: &Root, name: FeedName) -> io::Result<Option<Manifest>> {
@@ -64,7 +66,7 @@ pub fn current(root: &Root, name: FeedName) -> io::Result<Option<Manifest>> {
     Ok(Some(m))
 }
 pub(super) fn valid_manifest(name: FeedName, m: &Manifest) -> io::Result<()> {
-    if m.schema != 1
+    if !matches!(m.schema, 1 | 2)
         || !digest_name(&m.settings_hash)
         || !matches!(m.kind.as_str(), "asn" | "geoip")
         || m.inputs.is_empty()
@@ -198,22 +200,20 @@ pub(super) fn publish(
             hash: hash_file(path)?,
         });
     }
-    if let Some(old) = current(root, name)? {
-        if old.schema == 1
-            && old.kind == kind
-            && old.settings_hash == settings_hash
-            && old.inputs == components
-        {
+    let previous = current(root, name)?.filter(|m| m.schema == 2);
+    if let Some(old) = &previous {
+        if old.kind == kind && old.settings_hash == settings_hash && old.inputs == components {
             let _ =
                 open(root, name)?.ok_or_else(|| io::Error::other("provider selection missing"))?;
-            return Ok(old);
+            super::bundle::refresh(root, name, old, bodies)?;
+            return Ok(old.clone());
         }
     }
-    let identity = serde_json::to_vec(&(1u32, kind, &settings_hash, &components, stamp))
+    let identity = serde_json::to_vec(&(2u32, kind, &settings_hash, &components, stamp))
         .map_err(io::Error::other)?;
     let generation = crate::hash::hex(&Sha256::digest(identity));
     let m = Manifest {
-        schema: 1,
+        schema: 2,
         provider: name.as_str().into(),
         generation,
         settings_hash,
@@ -223,7 +223,18 @@ pub(super) fn publish(
         ipv6: components.iter().any(|c| c.input.family != Family::Ipv4),
         inputs: components,
     };
-    let intent = Intent { manifest: m };
+    let generations = directory(&dir, "generations")?;
+    let candidate = generations.join(&m.generation);
+    if candidate.try_exists()? {
+        // A provider can repeat a rejected body with a fixed Last-Modified.
+        // Only a matching evidence archive permits retrying that candidate.
+        super::recovery::check_settlement(root, name, &m)?;
+        super::recovery::entries(&candidate, &["ipv4.v4", "ipv6.v4"], &[])?;
+    }
+    let intent = Intent {
+        manifest: m,
+        previous,
+    };
     valid_manifest(name, &intent.manifest)?;
     super::recovery::require_idle(root, name)?;
     files::json(&apply.join("intent.json"), &intent)?;
@@ -246,7 +257,18 @@ pub(super) fn apply_intent(
 ) -> io::Result<Manifest> {
     let m = &intent.manifest;
     valid_manifest(name, m)?;
-    if current(root, name)?.is_some_and(|old| old != *m && old.stamp >= m.stamp) {
+    let selected = current(root, name)?;
+    if let Some(old) = selected.as_ref().filter(|old| old.schema == 2 && *old != m) {
+        super::bundle::verify(root, name, old)?;
+        let _ = open(root, name)?.ok_or_else(|| io::Error::other("provider selection missing"))?;
+    }
+    if m.schema == 2
+        && selected.as_ref() != Some(m)
+        && selected.as_ref().filter(|old| old.schema == 2) != intent.previous.as_ref()
+    {
+        return Err(io::Error::other("provider predecessor mismatch"));
+    }
+    if selected.is_some_and(|old| old != *m && old.stamp >= m.stamp) {
         return Err(io::Error::other(
             "provider intent would roll back selected generation",
         ));
@@ -262,7 +284,7 @@ pub(super) fn apply_intent(
     let dir = base(root, name);
     let generations = directory(&dir, "generations")?;
     let generation = directory(&generations, &m.generation)?;
-    reserve_capacity(&generations, &generation, m)?;
+    reserve_capacity(&generations, &generation, m, bodies)?;
     let work_parent = directory(&root.path().join("spool"), "provider-work")?;
     let work = directory(&work_parent, name.as_str())?;
     clear_work(&work)?;
@@ -337,6 +359,7 @@ pub(super) fn apply_intent(
         super::verify::candidate(&path, m, family, &labels, &cancel)?;
         checkpoint(file);
     }
+    super::bundle::retain(root, name, intent, bodies)?;
     sync_dir(&generation)?;
     checkpoint("generation");
     files::json(&dir.join("current.json"), m)?;
@@ -346,14 +369,19 @@ pub(super) fn apply_intent(
     clear_work(&work)?;
     Ok(m.clone())
 }
-fn digest_name(name: &str) -> bool {
+pub(super) fn digest_name(name: &str) -> bool {
     name.len() == 64
         && name
             .bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
-fn reserve_capacity(generations: &Path, generation: &Path, m: &Manifest) -> io::Result<()> {
+fn reserve_capacity(
+    generations: &Path,
+    generation: &Path,
+    m: &Manifest,
+    bodies: &[PathBuf],
+) -> io::Result<()> {
     const GIB: u64 = 1024 * 1024 * 1024;
     sdk::recover_provider_generation(generation, m.ipv4, m.ipv6)?;
     let mut reserve = 0;
@@ -369,6 +397,13 @@ fn reserve_capacity(generations: &Path, generation: &Path, m: &Manifest) -> io::
     }
     // Completed candidates already count below. Only one SDK workspace is active.
     let mut used = reserve + if reserve == 0 { 0 } else { GIB };
+    if m.schema == 2 {
+        // Count the larger of in-progress and final raw sizes once.
+        used += 64 * 1024;
+        for body in bodies {
+            used += fs::metadata(body)?.len();
+        }
+    }
     for entry in fs::read_dir(generations)? {
         let entry = entry?;
         if !entry.file_type()?.is_dir() || !entry.file_name().to_str().is_some_and(digest_name) {
@@ -377,11 +412,28 @@ fn reserve_capacity(generations: &Path, generation: &Path, m: &Manifest) -> io::
         for file in fs::read_dir(entry.path())? {
             let file = file?;
             if !file.file_type()?.is_file()
-                || !matches!(file.file_name().to_str(), Some("ipv4.v4" | "ipv6.v4"))
+                || !matches!(
+                    file.file_name().to_str(),
+                    Some(
+                        "ipv4.v4"
+                            | "ipv6.v4"
+                            | "component0"
+                            | "component1"
+                            | "receipts.json"
+                            | "component0.pending"
+                            | "component1.pending"
+                            | "receipts.pending"
+                    )
+                )
             {
                 return Err(io::Error::other("unexpected provider generation file"));
             }
-            used = used.saturating_add(file.metadata()?.len());
+            if entry.path() != generation
+                || m.schema != 2
+                || matches!(file.file_name().to_str(), Some("ipv4.v4" | "ipv6.v4"))
+            {
+                used = used.saturating_add(file.metadata()?.len());
+            }
         }
     }
     if used > 16 * GIB {
