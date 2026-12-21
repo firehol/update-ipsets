@@ -439,3 +439,16 @@ Use private fixtures for catalog redaction, policy snapshots, merge status,
 GeoIP-derived anonymous ranges, nested windows and interruption recovery.
 Run the catalog and daemon integration suites and the library tests serially
 with respect to Cargo rebuilds. Crash helpers relaunch the current executable.
+
+### Offline incremental comparison
+
+Follow the ingester README on private clones in an isolated network
+namespace. Run the two ignored tests serially and inspect both JSONL files
+and merge status. Check ledger prefixes before comparing revisions. Count
+membership differences even on equal-size feeds. Keep missed intermediate
+updates separate from reproducible single-step discrepancies.
+
+Include hidden `data/.cache.json` in migration fixtures. Confirm active counts,
+failure dates and initial merge eligibility before retries. Test unchanged
+success, restart, clock deferral, missing dates and artifact children. Never
+rebuild a test executable while its crash tests are relaunching it.

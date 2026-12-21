@@ -1,4 +1,6 @@
 //! Durable attempts are separate from membership stamps and HTTP validators.
+#[path = "schedule_legacy.rs"]
+mod legacy;
 use crate::{
     acquire::Session,
     catalog::Catalog,
@@ -8,6 +10,7 @@ use crate::{
     store::{self, files},
 };
 use iprange_livedb::FeedName;
+pub(crate) use legacy::seed_failures;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, io, path::PathBuf};
@@ -29,6 +32,8 @@ pub(super) struct Row {
     pub status: Status,
     #[serde(default)]
     pub failure_since: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub undated_failure: bool,
     failures: u32,
     last_attempt: Option<u64>,
     last_success: Option<u64>,
@@ -100,6 +105,7 @@ impl Row {
         self.status = match outcome {
             Applied | Unchanged => {
                 self.failure_since = None;
+                self.undated_failure = false;
                 self.failures = 0;
                 self.last_success = Some(time);
                 if matches!(outcome, Applied) {
@@ -110,6 +116,7 @@ impl Row {
             }
             Failed | Unavailable => {
                 self.failure_since.get_or_insert(time);
+                self.undated_failure = false;
                 self.failures = self.failures.saturating_add(1);
                 if matches!(outcome, Failed) {
                     Status::Failed

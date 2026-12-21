@@ -240,7 +240,13 @@ They are separate from ordinary first-seen membership and numeric history.
 
 Use a frozen private copy with original file modification times, including
 `lib/<name>/latest`, `new/`, numeric CSVs, `data/<name>.source` and
-`data/history/<name>/*.set` where available. Run with the matching SDK worker.
+`data/history/<name>/*.set` and the hidden `data/.cache.json` where available.
+Run with the matching SDK worker. Keep the Go cache private. The importer
+reads only the fields needed to identify active failures and their dates.
+It seeds ordinary schedule records before completing the import. The first
+check remains due immediately. A missing cache produces a warning and
+allows history-only copies to import. A malformed cache or a changed
+digest prevents completion. Retry from a consistent copy in a fresh root.
 
 ```
 update-ipsets-ingester import-history --config CONFIG --root NEW_ROOT --from PRIVATE_COPY
@@ -364,3 +370,42 @@ publication. The remaining feed publishes when the group ends. Downloads
 still run four at a time. Individual feed journals let recovery finish the
 history files after central publication. Provider updates, grouped source
 artifacts and derived results retain their own publication boundaries.
+
+### Offline incremental replay
+
+Use two frozen Go copies and a completed import from the older copy. Keep
+the original import untouched. In a private directory set INGESTER_REPLAY
+to its absolute path and INGESTER_PREVIOUS_GO to the older Go tree. Place
+the refreshed Go tree under `go` and two independent writable copies of
+the original import under `before` and `rust`. Never hard-link database
+files. Readers use writable sidecars. Keep the matching SDK worker beside
+the release build. Verify that source and merge definitions still agree.
+
+Run these opt-in tests in order on Linux with private file permissions and
+network access disabled. Build dependencies offline first. The replay writes
+only to its private directory. Use fresh copies for each attempt.
+
+```sh
+umask 077
+export INGESTER_REPLAY INGESTER_PREVIOUS_GO
+unshare -Urn cargo test --release --locked --offline --lib fetch::tests::replay_changed_downloads -- --ignored --exact
+unshare -Urn cargo test --release --locked --offline --lib store::import::comparison::verify_replay -- --ignored --exact
+```
+
+Check that each command ran exactly one test. Inspect `replay.jsonl` for
+input coverage, `diagnostics` for processing issues, `merges.json` for
+input selection and `comparison.jsonl` for address differences and dates.
+A successful test verifies internal transitions. Review nonzero differences
+against Go separately. A null ledger count means the earlier file is absent,
+the later file is absent or the earlier bytes were not an exact prefix.
+Multiple change rows imply missing intermediate observations. A zero count
+does not establish that no requests occurred. The clock uses replay time
+for acquisition and applies the stored latest timestamp when possible,
+falling back to the raw file time and enforcing the normal timestamp rules.
+Provider datasets and live HTTP behavior are outside this test.
+
+A missing cache can change which inputs qualify for a merge. Check
+differing inputs against the saved scheduler health before
+attributing differences to the range calculations. Copies taken while Go
+runs can contain raw files newer than their corresponding processed files.
+Repeat such comparisons with a paired sample and preserve the original result.

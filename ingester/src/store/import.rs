@@ -5,6 +5,8 @@ use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::os::unix::fs::DirBuilderExt;
 use std::time::UNIX_EPOCH;
+#[cfg(test)]
+mod comparison;
 mod ranges;
 use ranges::*;
 mod publish;
@@ -766,6 +768,18 @@ pub fn import_history(
                 .map(|(f, m)| (*f, m.history.as_slice())),
         )
         .collect();
+    let legacy_cache = base.join("data/.cache.json");
+    let cache_digest = match fs::symlink_metadata(&legacy_cache) {
+        Ok(_) => {
+            source_key(&base, &legacy_cache)?;
+            Some(ledger::digest(&legacy_cache)?)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            eprintln!("Warning: no data/.cache.json, prior download failures are unknown");
+            None
+        }
+        Err(e) => return Err(e),
+    };
     let spool_file = report::Spool::new(&root)?;
     let (mut report, total) = families(&root, &base, &jobs, &spool_file)?;
     if report.is_empty() {
@@ -775,6 +789,20 @@ pub fn import_history(
     publish::central(&root, &report, total)?;
     report::verify(&base, &audit_file, &report)?;
     drop(audit_file);
+    if let Some(expected) = cache_digest {
+        let seeded = crate::daemon::seed_failures(
+            &root,
+            catalog,
+            io::BufReader::new(File::open(&legacy_cache)?),
+        )?;
+        source_key(&base, &legacy_cache)?;
+        if ledger::digest(&legacy_cache)? != expected {
+            return Err(io::Error::other(
+                "legacy failure cache changed during import",
+            ));
+        }
+        eprintln!("Imported failure state for {seeded} sources");
+    }
     // Leaf directories were synced by the workers. Persist their parents and
     // the report before making completion visible.
     for dir in [

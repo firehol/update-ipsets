@@ -917,6 +917,16 @@ fn legacy_import_continues_history() {
     );
     fs::write(lib.join("history.csv"), &rows).unwrap();
     let before = ledger::digest(&lib.join("history.csv")).unwrap();
+    let cache = base.join("data/.cache.json");
+    fs::write(
+        &cache,
+        br#"{"entries":{"testfeed":{
+            "download_failures":66, "failure_started_date":150000,
+            "checked_date":190000, "last_status":"updated"
+        }}}"#,
+    )
+    .unwrap();
+    let cache_before = ledger::digest(&cache).unwrap();
     assert!(import_history(&catalog(), &base, &base.join("nested")).is_err());
     assert_eq!(import_history(&catalog(), &base, &out).unwrap(), 3);
     assert!(import_history(&catalog(), &base, &out).is_err());
@@ -940,6 +950,14 @@ fn legacy_import_continues_history() {
         recover(&mut root, &catalog(), &mut io::sink()).unwrap();
     }
     assert_central(&root);
+    assert_eq!(ledger::digest(&cache).unwrap(), cache_before);
+    let now = 200000 + 61 * 86400;
+    let c = merge_fixture_catalog();
+    let failures = crate::daemon::replay_failures(&root, &c, now).unwrap();
+    assert_eq!(failures["testfeed"], 150000);
+    let initial = refresh_merges(&mut root, &c, now, &failures).unwrap();
+    assert_eq!(initial.merges["derived"].included, ["testfeed"]);
+    assert_eq!(ranges(&root, "derived"), vec![(1, 5)]);
     assert_eq!(ranges(&root, "testfeed_1d"), vec![(1, 8)]);
     assert!(!out.join("state/feeds/testfeed_1d/history.csv").exists());
     let dir = out.join("state/feeds/testfeed");
@@ -948,6 +966,9 @@ fn legacy_import_continues_history() {
         format!("{rows}\n")
     );
     let next = run(&mut root, 200001, "0.0.0.1\n");
+    assert!(crate::daemon::replay_failures(&root, &catalog(), 200001)
+        .unwrap()
+        .is_empty());
     assert_eq!(next.removed, 4);
     assert_central(&root);
     assert_eq!(

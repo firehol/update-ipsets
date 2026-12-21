@@ -468,3 +468,28 @@ in `state/central/batch.json`. Earlier staged inputs have only individual
 intents and recover independently. Once the list is durable, recovery requires
 all central identities at their predecessors or all at the targets. Confirm
 publication before removing the list, finalizing feeds or starting windows.
+
+### Offline incremental comparison (decision 57)
+
+Use frozen copies and a disposable import clone. Replay changed source
+bodies through normal acceptance, application, window and merge handling,
+then reopen and recover. Measure exact final membership and net changes
+against both Go snapshots. Independently check dates, removals and derived
+sets from the preceding Rust state and selected inputs. Report missing
+bodies, providers, skipped revisions, timestamp adjustments and missing
+cohort coverage separately. No elapsed trial period is required. Neither
+live scheduling nor upstream download behavior is measured.
+
+### Migration of active download failures
+
+Read the optional hidden `data/.cache.json` from the frozen Go tree.
+Preserve configured source and artifact child failure counts, checked dates
+and failure starts in normal scheduler records bound to the configuration
+and selected generations. A positive count is evidence even when the last
+status says updated. Also honor Go's four unavailable status values.
+Use the checked date if no positive start exists. With neither date, retain
+an active failure and rely on last-change age until a dated retry. A missing
+cache warrants a warning. A malformed or changed cache prevents completion.
+Keep checks due immediately. Do not copy URLs, last error details or the
+entire cache into the destination. Success clears the streak, including an
+unchanged response. A matching local body alone cannot establish success.

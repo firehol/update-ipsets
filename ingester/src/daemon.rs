@@ -2,6 +2,7 @@
 mod dispatch;
 mod monitor;
 mod schedule;
+pub(crate) use schedule::seed_failures;
 
 use crate::{
     catalog::Catalog,
@@ -168,6 +169,27 @@ pub fn run(
     reporter.report(phase, &[])?;
     result
 }
+fn active_failures(jobs: &[Job], time: u64) -> BTreeMap<String, u64> {
+    jobs.iter()
+        .flat_map(Job::rows)
+        .filter_map(|(name, row)| {
+            // Without a recorded start only the last change proves elapsed time.
+            row.failure_since
+                .or(row.undated_failure.then_some(time))
+                .map(|v| (name.to_owned(), v))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+pub(crate) fn replay_failures(
+    root: &Root,
+    catalog: &Catalog,
+    time: u64,
+) -> io::Result<BTreeMap<String, u64>> {
+    Ok(active_failures(&schedule::load(root, catalog, time)?, time))
+}
+
 fn compose(
     root: &mut Root,
     catalog: &Catalog,
@@ -178,11 +200,7 @@ fn compose(
         return Ok(None);
     }
     let time = now()?;
-    let failures = jobs
-        .iter()
-        .flat_map(Job::rows)
-        .filter_map(|(name, row)| row.failure_since.map(|v| (name.to_owned(), v)))
-        .collect();
+    let failures = active_failures(jobs, time);
     let report = store::refresh_merges(root, catalog, time, &failures)?;
     reporter
         .snapshot

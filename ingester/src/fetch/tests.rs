@@ -688,3 +688,12 @@ fn redirected_target_never_inherits_a_validator() {
         .to_lowercase()
         .contains("if-modified-since"));
 }
+
+#[test]
+#[ignore = "requires a disposable imported clone and a refreshed private Go snapshot"]
+fn replay_changed_downloads() {
+    replay::run().unwrap();
+}
+
+#[path = "replay.rs"]
+mod replay;
