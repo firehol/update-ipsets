@@ -262,6 +262,9 @@ Public end-user methodology page:
 Project SOW status: initialized
 
 ### Experimental Rust ingester
+- M5 loads only runtime health policy at startup and validates configured overrides. Use a private catalog for tests. Preserve pending merge scratch during replay.
+
+- Offline import uses SOW-0132 and a frozen private source. Never reuse an incomplete destination or enable a service during validation.
 
 - `ingester/` is a separate Rust crate, supporting catalog checks, one-shot and scheduled ingestion and recovery.
 - Read `ingester/README.md` and `.agents/sow/specs/ingester.md`; SOW-0128 controls M1.

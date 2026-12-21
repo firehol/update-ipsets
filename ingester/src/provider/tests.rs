@@ -228,6 +228,22 @@ fn geolite_multi_label_and_family_separation() {
         &[path],
     )
     .unwrap();
+    let mut c = crate::catalog::Catalog::default();
+    c.sources
+        .insert(name, source("maxmind_country_csv", "geoip", Family::Both));
+    let merged = FeedName::new("merged").unwrap();
+    c.merges.insert(
+        merged,
+        serde_saphyr::from_str("sources: [anonymous]").unwrap(),
+    );
+    crate::store::refresh_merges(&mut root, &c, u32::MAX.into(), &Default::default()).unwrap();
+    assert_eq!(
+        crate::store::state(&root, merged)
+            .unwrap()
+            .unwrap()
+            .addresses,
+        256
+    );
     let r = open(&root, name).unwrap().unwrap();
     let v4 = r.ipv4.unwrap();
     let v6 = r.ipv6.unwrap();

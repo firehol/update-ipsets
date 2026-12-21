@@ -51,7 +51,11 @@ fn real_catalog_and_cli() {
 fn optional_fields_and_processor_forms_are_preserved() {
     let f = Fixture::new();
     f.source("sources:\n  static_feed: {}\n  feed:\n    frequency: 0\n    url: artifact://example\n    processor:\n      - remove_comments\n      - select: column\n      - transform: {pattern: abc, replacement: def}\n    unknown: {nested: [1, 2]}\n");
-    fs::write(f.0.join("runtime.yaml"), "[invalid secret sentinel").unwrap();
+    fs::write(
+        f.0.join("runtime.yaml"),
+        "runtime: {unrelated: secret-sentinel}",
+    )
+    .unwrap();
     let c = catalog::load(&f.0).unwrap();
     let source = &c.sources[&FeedName::new("feed").unwrap()];
     assert_eq!(source.frequency, Some(0));
@@ -60,7 +64,7 @@ fn optional_fields_and_processor_forms_are_preserved() {
     assert_eq!(c.sources[&FeedName::new("static_feed").unwrap()].url, None);
     assert_eq!(
         fs::read_to_string(f.0.join("runtime.yaml")).unwrap(),
-        "[invalid secret sentinel"
+        "runtime: {unrelated: secret-sentinel}"
     );
 }
 #[test]
@@ -368,4 +372,72 @@ fn invalid_provider_components_fail_without_echoing_urls() {
         let error = catalog::load(&f.0).unwrap_err();
         assert!(!error.to_string().contains("secret_sentinel"));
     }
+}
+
+#[test]
+fn runtime_policy_is_loaded_once_and_drives_merge_warnings() {
+    use update_ipsets_ingester::merge::{Composition, Health, Observation};
+    let f = Fixture::new();
+    f.source("sources: {a: {category: local}, b: {category: other}}\nmerges: {m: {sources: [b], exclude: [a]}}\n");
+    let path = f.0.join("runtime.yaml");
+    fs::write(&path,"runtime:\n  token: secret-sentinel\n  feed_health_archival_threshold_minutes: 8\n  feed_health_single_observation_grace_minutes: 15\n  feed_health_category_thresholds:\n    local: {healthy_cadence_minutes: 2, risky_cadence_minutes: 5}\n").unwrap();
+    fs::write(f.0.join("categories.yaml"), "categories: {other: {}}").unwrap();
+    assert!(catalog::load(&f.0).is_err());
+    fs::write(
+        f.0.join("categories.yaml"),
+        "categories: {local: {}, other: {}}",
+    )
+    .unwrap();
+    let c = catalog::load(&f.0).unwrap();
+    assert!(!format!("{c:?}").contains("secret-sentinel"));
+    fs::write(&path, "[broken secret-sentinel").unwrap();
+    let a = FeedName::new("a").unwrap();
+    let m = FeedName::new("m").unwrap();
+    let mut obs = Observation {
+        enabled: true,
+        usable: true,
+        updates: 2,
+        entries: 1,
+        last_change: 1000,
+        failure_since: None,
+    };
+    let evaluate = |o: Observation, now| {
+        Composition::evaluate(m, &c.merges[&m], |n| Ok(c.merge_input(n, o, now))).unwrap()
+    };
+    assert!(evaluate(obs, 1599).warnings.is_empty());
+    assert_eq!(evaluate(obs, 1600).warnings[0].health, Health::Unmaintained);
+    obs.updates = 1;
+    assert!(evaluate(obs, 1600).warnings.is_empty());
+    obs.failure_since = Some(1500);
+    assert_eq!(evaluate(obs, 1600).warnings[0].health, Health::Failing);
+    assert_eq!(evaluate(obs, 2380).warnings[0].health, Health::Archived);
+    assert_eq!(c.merge_input(a, obs, 2379).health, Health::Failing);
+    assert!(catalog::load(&f.0).is_err());
+}
+#[test]
+fn invalid_runtime_never_echoes_values() {
+    let f = Fixture::new();
+    f.source("sources: {feed: {}}");
+    let path = f.0.join("runtime.yaml");
+    for text in ["[secret-sentinel", "runtime: {feed_health_default_risky_cadence_minutes: secret-sentinel}", "runtime: {token: secret-sentinel, feed_health_single_observation_grace_minutes: 0}", "runtime: {feed_health_category_thresholds: {secret-sentinel: {healthy_cadence_minutes: 3, risky_cadence_minutes: 1}}}"]{
+ fs::write(&path,text).unwrap();
+ let out=Command::new(env!("CARGO_BIN_EXE_update-ipsets-ingester")).args(["check-catalog","--config"]).arg(&f.0).output().unwrap();
+ assert!(!out.status.success());
+ assert!(out.stdout.is_empty());
+ let error=String::from_utf8(out.stderr).unwrap();assert!(error.contains("runtime.yaml"));assert!(!error.contains("secret-sentinel"));
+ }
+}
+
+#[test]
+fn publication_batch_size_defaults_to_one_and_rejects_invalid_sizes() {
+    let f = Fixture::new();
+    f.source("sources: {a: {}}");
+    let path = f.0.join("runtime.yaml");
+    assert_eq!(catalog::load(&f.0).unwrap().health.commit_batch_size, 1);
+    for value in ["0", "-1", "1.5", "bad"] {
+        fs::write(&path, format!("runtime: {{commit_batch_size: {value}}}")).unwrap();
+        assert!(catalog::load(&f.0).is_err());
+    }
+    fs::write(path, "runtime: {commit_batch_size: 12}").unwrap();
+    assert_eq!(catalog::load(&f.0).unwrap().health.commit_batch_size, 12);
 }

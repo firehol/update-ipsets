@@ -1,5 +1,5 @@
 //! Replay only the exact journaled suffix of ingester-owned numeric ledgers.
-use super::{checkpoint, files};
+use super::checkpoint;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -35,7 +35,7 @@ pub(super) fn prepare(
     io::copy(&mut File::open(rows)?, &mut batch)?;
     batch.sync_all()?;
     drop(batch);
-    crate::layout::sync_dir(apply)?;
+    // The journal rename syncs this directory before first-seen publication.
     let (length, hash) = digest(&batch_path)?;
     Ok(Append {
         name: name.into(),
@@ -91,7 +91,7 @@ pub(super) fn apply(directory: &Path, staging: &Path, append: &Append) -> io::Re
         file.set_len(append.offset)?;
         file.seek(SeekFrom::Start(append.offset))?;
         input.rewind()?;
-        let mut buffer = [0; 64];
+        let mut buffer = [0; 8192];
         loop {
             let n = input.read(&mut buffer)?;
             if n == 0 {
@@ -102,17 +102,19 @@ pub(super) fn apply(directory: &Path, staging: &Path, append: &Append) -> io::Re
         }
     }
     file.sync_all()?;
-    crate::layout::sync_dir(directory)?;
+    // The caller syncs the directory once after all ledger files.
     checkpoint(&format!("ledger.{}", append.name));
     Ok(())
 }
 pub(crate) fn digest(path: &Path) -> io::Result<(u64, String)> {
+    digest_with_buffer(path, &mut [0; 65536])
+}
+pub(super) fn digest_with_buffer(path: &Path, b: &mut [u8; 65536]) -> io::Result<(u64, String)> {
     let mut file = File::open(path)?;
     let mut h = Sha256::new();
     let mut length = 0;
-    let mut b = [0; 65536];
     loop {
-        let n = file.read(&mut b)?;
+        let n = file.read(b)?;
         if n == 0 {
             break;
         }
@@ -122,5 +124,6 @@ pub(crate) fn digest(path: &Path) -> io::Result<(u64, String)> {
     Ok((length, crate::hash::hex(&h.finalize())))
 }
 pub(super) fn rows(path: &Path, text: &str) -> io::Result<()> {
-    files::atomic(path, text.as_bytes())
+    // Only the checksummed batch is replayed. Rows are disposable input.
+    fs::write(path, text)
 }

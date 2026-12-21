@@ -679,17 +679,13 @@ The semantic contract for a merge is:
 - its set expression is `union(sources) - union(exclude)`; additions are
   evaluated first, then exclusions
 - the same feed MUST NOT appear in both `sources` and `exclude`
-- it is composed by the downloader from the latest durable local canonical feed
-  bodies of the additive and subtractive inputs that are both:
-  - currently enabled
-  - not currently excluded from merge composition by health policy
-    (`archived` and `unmaintained`)
-- it does not independently fetch upstream content
-- if any currently eligible input lacks a durable local canonical feed body, the
-  merge composition attempt MUST fail
-- if any configured subtractive input is disabled, archived, unmaintained, or
-  missing while the merge has at least one eligible additive input, the merge
-  composition attempt MUST fail rather than publish a broader-than-configured set
+- the downloader uses committed bodies of enabled additive inputs except
+  archived or unmaintained ones. It does not fetch upstream data for a merge
+- when at least one additive input is eligible, missing required bodies or
+  disabled exclusions MUST block composition and preserve the previous result
+- enabled exclusions with usable committed bodies MUST be subtracted even
+  when archived, unmaintained or currently failing. Attach a warning to the
+  merge naming the input, its health issue and the use of the saved body
 - if no additive inputs remain currently eligible for composition, the merge is
   operationally disabled for composition
 - re-enabling an input does not force immediate recomposition; the merge waits
@@ -863,3 +859,11 @@ Any implementation is acceptable if it preserves the same:
 - accepted configuration language
 - validation guarantees
 - resulting feed/artifact semantics
+
+## Rust ingester publication
+
+The runtime mapping in runtime.yaml accepts `commit_batch_size`, a positive
+integer with default 1. Independent scheduled feed results share a central
+publication up to this limit. At most four downloads run at once. Dependency
+boundaries and the end of a dispatch flush partial batches. This setting
+does not split the initial offline migration.

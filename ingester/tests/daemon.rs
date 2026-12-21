@@ -587,3 +587,105 @@ fn conditional_restart_refreshes_deadline_without_another_history_row() {
     );
     assert_eq!(history, f.history("sample"));
 }
+
+#[test]
+fn daemon_merges_after_source_round_and_skips_identical_restart() {
+    let f=Fixture::new("  add: {ipv: ipv4, frequency: 0, static: [192.0.2.1,192.0.2.2]}\n  remove: {ipv: ipv4, frequency: 0, static: [192.0.2.2]}");
+    fs::write(
+        f.0.join("merges/test.yaml"),
+        "merges: {combined: {ipv: ipv4, sources: [add], exclude: [remove]}}",
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let mut daemon = f.start();
+        let status = daemon.observe(&f, |s| {
+            s["phase"] == "running" && s["merges"]["combined"]["status"] == "ready"
+        });
+        assert_eq!(status["merges"]["combined"]["subtracted"][0], "remove");
+        daemon.signal("-TERM");
+        daemon.stop(&f);
+        let text = f.history("combined");
+        assert_eq!(text.lines().count(), 2);
+        assert!(text.ends_with(",1,1\n"));
+    }
+}
+
+#[test]
+fn larger_publication_batch_stops_after_admitted_downloads() {
+    let servers: Vec<_> = (0..5).map(|_| Upstream::new()).collect();
+    let f = Fixture::new(
+        &servers
+            .iter()
+            .enumerate()
+            .map(|(i, s)| s.source(&format!("peer{i}")))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    fs::write(f.0.join("runtime.yaml"), "runtime: {commit_batch_size: 8}").unwrap();
+    let mut daemon = f.start();
+    let held: Vec<_> = servers[..4].iter().map(Upstream::request).collect();
+    daemon.observe(&f, |s| s["active"].as_array().is_some_and(|v| v.len() == 4));
+    daemon.signal("-TERM");
+    daemon.observe(&f, |s| s["phase"] == "stopping");
+    for (index, stream) in held.into_iter().enumerate() {
+        if index < 2 {
+            reply(stream, "200 OK", "192.0.2.1\n");
+        } else {
+            reply(stream, "503 Busy", "");
+        }
+    }
+    daemon.stop(&f);
+    servers[4].assert_idle();
+    let mut reader = iprange_livedb::LiveReader::open(
+        f.0.join("root/state/central/ipv4.v4"),
+        &iprange_livedb::CancellationToken::new(),
+    )
+    .unwrap();
+    assert_eq!(reader.info().unwrap().transaction_id, 2);
+    for name in ["peer0", "peer1"] {
+        assert!(reader.lookup_feed(name).unwrap().is_some());
+    }
+    reader.close().unwrap();
+}
+
+#[test]
+fn publication_crosses_acquisition_waves_and_flushes_the_remainder() {
+    use iprange_livedb::{CancellationToken, LiveReader};
+
+    let servers: Vec<_> = (0..6).map(|_| Upstream::new()).collect();
+    let f = Fixture::new(
+        &servers
+            .iter()
+            .enumerate()
+            .map(|(i, s)| s.source(&format!("peer{i}")))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    fs::write(f.0.join("runtime.yaml"), "runtime: {commit_batch_size: 5}").unwrap();
+    let mut daemon = f.start();
+    for server in &servers[..4] {
+        reply(server.request(), "200 OK", "192.0.2.1\n");
+    }
+    let fifth = servers[4].request();
+    let last = servers[5].request();
+    let central = f.0.join("root/state/central/ipv4.v4");
+    assert!(!central.exists());
+    reply(fifth, "200 OK", "192.0.2.2\n");
+    daemon.observe(&f, |s| s["feeds"]["peer4"]["status"] == "applied");
+    let token = CancellationToken::new();
+    let mut pinned = LiveReader::open(&central, &token).unwrap();
+    assert_eq!(pinned.info().unwrap().transaction_id, 2);
+    for i in 0..5 {
+        assert!(pinned.lookup_feed(&format!("peer{i}")).unwrap().is_some());
+    }
+    reply(last, "200 OK", "192.0.2.3\n");
+    daemon.observe(&f, |s| s["feeds"]["peer5"]["status"] == "applied");
+    assert!(pinned.lookup_feed("peer5").unwrap().is_none());
+    let mut latest = LiveReader::open(&central, &token).unwrap();
+    assert_eq!(latest.info().unwrap().transaction_id, 3);
+    assert!(latest.lookup_feed("peer5").unwrap().is_some());
+    latest.close().unwrap();
+    pinned.close().unwrap();
+    daemon.signal("-TERM");
+    daemon.stop(&f);
+}

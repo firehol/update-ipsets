@@ -74,30 +74,43 @@ pub(super) fn ensure_live(path: &Path, kind: ValueKind, value_tag: ValueTag) -> 
         ) {
             return Err(io::Error::other("new live creation residue unresolved"));
         }
-        let r = check(create_live(
-            path,
-            AddressFamily::Ipv4,
-            kind,
-            StructureKind::None,
-            value_tag,
-            4,
-            &cancellation(),
-            false,
-        ))?;
-        if r.state != CreationState::Created {
-            return Err(io::Error::other("live creation not confirmed"));
-        }
+        create_pair(path, kind, value_tag)?;
     }
     if !creation.initialized {
         files::json(&intent, &Creation { initialized: true })?;
     }
     Ok(())
 }
+fn create_pair(path: &Path, kind: ValueKind, value_tag: ValueTag) -> io::Result<()> {
+    let r = check(create_live(
+        path,
+        AddressFamily::Ipv4,
+        kind,
+        StructureKind::None,
+        value_tag,
+        4,
+        &cancellation(),
+        false,
+    ))?;
+    if r.state != CreationState::Created {
+        return Err(io::Error::other("live creation not confirmed"));
+    }
+    Ok(())
+}
+
+// The private importer syncs the containing directory after all files close.
+pub(super) fn mark_import_live(path: &Path) -> io::Result<()> {
+    super::import::private_json(
+        &path.with_extension("creation.json"),
+        &Creation { initialized: true },
+    )
+}
+
 pub(super) fn writer(path: &Path) -> io::Result<Writer> {
     check(LiveWriter::open(path, budget(), &cancellation())).map(Writer)
 }
 pub(super) fn committed(result: CommitResult) -> io::Result<()> {
-    if result.durability != CommitDurability::Committed {
+    if result.durability != CommitDurability::Committed || result.cause.is_some() {
         return Err(io::Error::other(
             "SDK commit is not confirmed; recovery required",
         ));
@@ -105,10 +118,6 @@ pub(super) fn committed(result: CommitResult) -> io::Result<()> {
     Ok(())
 }
 pub(super) fn close(writer: &mut LiveWriter) -> io::Result<()> {
-    match check(writer.reclaim(256, 262144, &cancellation()))? {
-        ReclaimResult::NoChange => {}
-        ReclaimResult::Commit { commit, .. } => committed(commit)?,
-    }
     let result = check(writer.close())?;
     if result.outcome != CloseOutcome::Closed {
         return Err(io::Error::other("SDK writer close incomplete"));
@@ -275,4 +284,13 @@ pub(super) fn finish(workflow: FinishedWorkflow<'_>, bytes: &[u8]) -> io::Result
         }
         FinishedWorkflow::NoChange(_) => Ok(false),
     }
+}
+
+pub(super) fn require_shared_read() -> io::Result<()> {
+    if iprange_livedb::creator_only_requested() {
+        return Err(std::io::Error::other(
+            "IPRANGE_CREATOR_ONLY conflicts with ingester shared-read policy",
+        ));
+    }
+    Ok(())
 }

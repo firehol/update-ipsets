@@ -3,8 +3,10 @@
 mod recovery;
 pub use recovery::recover;
 pub(crate) mod artifact;
+mod batch;
 pub(crate) mod files;
 mod ledger;
+pub(crate) use batch::Batch;
 pub(crate) use ledger::digest;
 mod rejection;
 pub use rejection::is_rejected;
@@ -12,6 +14,8 @@ pub(crate) mod sdk;
 mod source;
 mod windows;
 pub(crate) use windows::build as windows_serial;
+mod derived;
+mod import;
 mod workflow;
 use crate::{
     catalog::{ProcessorStep, Source},
@@ -19,6 +23,8 @@ use crate::{
     layout::Root,
     parse::{Counts, Parser},
 };
+pub use derived::refresh_merges;
+pub use import::import_history;
 use iprange_livedb::*;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -36,8 +42,20 @@ struct Identity {
     #[serde(default)]
     policy_version: u8,
 }
+impl Identity {
+    fn from_state(feed: FeedName, state: &FeedState) -> Self {
+        Self {
+            feed: feed.as_str().into(),
+            stamp: state.receipt.stamp,
+            hash: state.receipt.hash.clone(),
+            policy_version: state.policy_version,
+        }
+    }
+}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Intent {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    derived: bool,
     id: Identity,
     receipt: Receipt,
     #[serde(deserialize_with = "read_processors")]
@@ -75,6 +93,8 @@ pub struct FilterCounts {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FeedState {
+    #[serde(default)]
+    pub observations: u64,
     pub receipt: Receipt,
     pub counts: Counts,
     #[serde(default)]
@@ -109,18 +129,21 @@ impl Paths {
         let state = files::dir(root.path(), "state")?;
         let feeds = files::dir(&state, "feeds")?;
         let dir = files::dir(&feeds, feed.as_str())?;
-        let apply = files::dir(&dir, "apply")?;
-        let central = files::dir(&state, "central")?.join("ipv4.v4");
-        Ok(Self {
+        files::dir(&dir, "apply")?;
+        files::dir(&state, "central")?;
+        Ok(Self::at(root, feed, dir))
+    }
+    fn at(root: &Root, feed: FeedName, dir: PathBuf) -> Self {
+        Self {
             feed,
             current: dir.join("current.ipv4.v4"),
             first: dir.join("first_seen.ipv4.v4"),
             recent: dir.join("recent_removed.ipv4.v4"),
             inbox: root.path().join("spool/inbox").join(feed.as_str()),
+            apply: dir.join("apply"),
             dir,
-            apply,
-            central,
-        })
+            central: root.path().join("state/central/ipv4.v4"),
+        }
     }
 }
 pub fn state(root: &Root, feed: FeedName) -> io::Result<Option<FeedState>> {
@@ -174,14 +197,20 @@ pub(crate) fn apply_serial(
     source: &Source,
     diagnostics: &mut impl Write,
 ) -> io::Result<FeedState> {
-    validate_source(source)?;
-    if state(root, feed)?.is_some_and(|s| s.parent.is_some()) {
-        return Err(io::Error::other("source name belongs to a derived feed"));
-    }
     let paths = Paths::new(root, feed)?;
     if paths.apply.join("done.json").try_exists()? {
         cleanup(&paths)?;
         return state(root, feed)?.ok_or_else(|| io::Error::other("completed feed state missing"));
+    }
+    let intent = source_intent(root, &paths, source)?;
+    apply_intent(root, &paths, &intent, diagnostics)
+}
+
+fn source_intent(root: &Root, paths: &Paths, source: &Source) -> io::Result<Intent> {
+    let feed = paths.feed;
+    validate_source(source)?;
+    if state(root, feed)?.is_some_and(|s| s.parent.is_some()) {
+        return Err(io::Error::other("source name belongs to a derived feed"));
     }
     let intent_path = paths.apply.join("intent.json");
     let intent = if intent_path.try_exists()? {
@@ -205,6 +234,7 @@ pub(crate) fn apply_serial(
             return Err(io::Error::other("inbox does not advance applied feed"));
         }
         let intent = Intent {
+            derived: false,
             id: Identity {
                 feed: feed.as_str().into(),
                 stamp: receipt.stamp,
@@ -219,7 +249,7 @@ pub(crate) fn apply_serial(
         files::json(&intent_path, &intent)?;
         intent
     };
-    apply_intent(root, &paths, &intent, diagnostics)
+    Ok(intent)
 }
 fn apply_intent(
     root: &Root,
@@ -227,6 +257,18 @@ fn apply_intent(
     intent: &Intent,
     diagnostics: &mut impl Write,
 ) -> io::Result<FeedState> {
+    let journal = prepare_intent(root, paths, intent, diagnostics)?;
+    workflow::central(&[(paths, &journal)])?;
+    checkpoint("central");
+    finish_intent(root, paths, intent, journal)
+}
+
+fn prepare_intent(
+    root: &Root,
+    paths: &Paths,
+    intent: &Intent,
+    diagnostics: &mut impl Write,
+) -> io::Result<Journal> {
     if paths.apply.join("rejected.json").try_exists()? {
         rejection::finish(paths)?;
         return Err(rejection::reported());
@@ -246,7 +288,9 @@ fn apply_intent(
         false
     };
     if !current_matches {
-        if intent.parent.is_some() {
+        if intent.derived {
+            derived::publish(root, paths, intent, &bytes)?;
+        } else if intent.parent.is_some() {
             windows::publish(root, paths, intent, &bytes)?;
         } else {
             let body = paths.inbox.join("body");
@@ -303,6 +347,7 @@ fn apply_intent(
     for append in &journal.appends {
         ledger::apply(&paths.dir, &paths.apply, append)?;
     }
+    crate::layout::sync_dir(&paths.dir)?;
     checkpoint("ledgers");
     if intent.parent.is_none() {
         if let Some(&minutes) = intent.history.iter().max() {
@@ -310,12 +355,19 @@ fn apply_intent(
         }
     }
     checkpoint("recent");
-    workflow::central(paths, intent, &current)?;
     drop(current);
-    checkpoint("central");
+    Ok(journal)
+}
+
+fn finish_intent(
+    root: &Root,
+    paths: &Paths,
+    intent: &Intent,
+    journal: Journal,
+) -> io::Result<FeedState> {
     files::json(&paths.dir.join("feed.json"), &journal.state)?;
     checkpoint("feed_state");
-    if intent.parent.is_none() {
+    if intent.parent.is_none() && !intent.derived {
         let cache = files::dir(&files::dir(root.path(), "spool")?, "cache")?;
         let cache = files::dir(&cache, paths.feed.as_str())?;
         let tmp = cache.join("body.pending");
@@ -387,8 +439,14 @@ fn cleanup(paths: &Paths) -> io::Result<()> {
         "done.pending",
         "intent.json",
     ] {
-        files::remove(&paths.apply.join(name))?;
+        match fs::remove_file(paths.apply.join(name)) {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
     }
+    // Keep the durable completion marker until all other removals are durable.
+    crate::layout::sync_dir(&paths.apply)?;
     files::remove(&paths.apply.join("done.json"))?;
     fs::remove_dir(&paths.apply)?;
     crate::layout::sync_dir(&paths.dir)
@@ -431,6 +489,7 @@ fn names(path: &Path) -> io::Result<Vec<FeedName>> {
 
 /// Reserve generated identities before any parent or derived state changes.
 pub fn validate_namespace(catalog: &crate::catalog::Catalog) -> io::Result<()> {
+    derived::validate(catalog)?;
     let mut owners = BTreeMap::new();
     for (parent, source) in &catalog.sources {
         for &minutes in &source.history {

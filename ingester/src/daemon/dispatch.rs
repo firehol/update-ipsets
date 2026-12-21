@@ -95,6 +95,17 @@ fn complete(
     }
     Ok(())
 }
+fn admit(root: &Root, jobs: &mut [Job], reporter: &Reporter) -> io::Result<()> {
+    let time = now()?;
+    for job in jobs {
+        job.begin(root, time)?;
+        reporter
+            .monitor
+            .event("started", Some(job.name.as_str()), time);
+    }
+    Ok(())
+}
+
 pub(super) fn run(
     root: &mut Root,
     catalog: &Catalog,
@@ -102,6 +113,10 @@ pub(super) fn run(
     reporter: &Reporter,
 ) -> io::Result<()> {
     let monitor = &reporter.monitor;
+    if !batch[0].children.is_empty() || batch[0].provider {
+        admit(root, batch, reporter)?;
+        reporter.report("running", batch)?;
+    }
     let first = &mut batch[0];
     if !first.children.is_empty() {
         let results = artifact(root, catalog, first)?;
@@ -112,42 +127,89 @@ pub(super) fn run(
         return complete(root, first, &[(first.name, result)], monitor);
     }
     let shared = &*root;
-    thread::scope(|scope| {
-        let (sender, receiver) = std::sync::mpsc::sync_channel(batch.len());
-        for (index, job) in batch.iter().enumerate() {
-            let name = job.name;
-            let source = &catalog.sources[&name];
-            let prior = store::state(shared, name)?;
-            let sender = sender.clone();
-            thread::Builder::new().spawn_scoped(scope, move || {
-                let result = store::validate_source(source).ok().map(|_| {
-                    acquire::fetch_scheduled(
-                        shared,
-                        name,
-                        source,
-                        prior.as_ref().map(|s| &s.receipt),
-                    )
-                });
-                let _ = sender.send((index, result));
-            })?;
+    let mut pending = store::Batch::default();
+    let mut indices = Vec::new();
+    for start in (0..batch.len()).step_by(4) {
+        let end = batch.len().min(start + 4);
+        if reporter.stop.load(super::Relaxed) {
+            break;
         }
-        drop(sender);
-        // Keep publication serialized without waiting for the slowest peer.
-        for remaining in (0..batch.len()).rev() {
-            let (index, download) = receiver
-                .recv()
-                .map_err(|_| io::Error::other("acquisition worker failed"))?;
-            let job = &mut batch[index];
-            let name = job.name;
-            let result = match download {
-                Some(result) => settle(shared, name, &catalog.sources[&name], result)?,
-                None => Kind::Failed,
-            };
-            complete(shared, job, &[(name, result)], monitor)?;
-            if remaining > 0 {
-                reporter.report("running", batch)?;
+        admit(shared, &mut batch[start..end], reporter)?;
+        reporter.report("running", &batch[..end])?;
+        thread::scope(|scope| {
+            let (sender, receiver) = std::sync::mpsc::sync_channel(end - start);
+            for (index, job) in batch.iter().enumerate().take(end).skip(start) {
+                let name = job.name;
+                let source = &catalog.sources[&name];
+                let prior = store::state(shared, name)?;
+                let sender = sender.clone();
+                thread::Builder::new().spawn_scoped(scope, move || {
+                    let result = store::validate_source(source).ok().map(|_| {
+                        acquire::fetch_scheduled(
+                            shared,
+                            name,
+                            source,
+                            prior.as_ref().map(|s| &s.receipt),
+                        )
+                    });
+                    let _ = sender.send((index, result));
+                })?;
             }
-        }
-        Ok(())
-    })
+            drop(sender);
+            // Keep publication serialized without waiting for the slowest peer.
+            for remaining in (start..end).rev() {
+                let (index, download) = receiver
+                    .recv()
+                    .map_err(|_| io::Error::other("acquisition worker failed"))?;
+                let name = batch[index].name;
+                let source = &catalog.sources[&name];
+                let result = match download {
+                    Some(Ok(Outcome::Accepted { .. })) => {
+                        match pending.stage(shared, name, source) {
+                            Ok(()) => {
+                                indices.push(index);
+                                if pending.len() >= catalog.health.commit_batch_size {
+                                    flush(shared, batch, &mut pending, &mut indices, monitor)?;
+                                }
+                                None
+                            }
+                            Err(e) if store::is_rejected(&e) => Some(Kind::Failed),
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    Some(result) => Some(settle(shared, name, source, result)?),
+                    None => Some(Kind::Failed),
+                };
+                if let Some(result) = result {
+                    complete(shared, &mut batch[index], &[(name, result)], monitor)?;
+                }
+                if remaining > start {
+                    reporter.report("running", &batch[..end])?;
+                }
+            }
+            Ok(())
+        })?;
+        reporter.report("running", &batch[..end])?;
+    }
+    flush(shared, batch, &mut pending, &mut indices, monitor)
+}
+
+fn flush(
+    root: &Root,
+    jobs: &mut [Job],
+    pending: &mut store::Batch,
+    indices: &mut Vec<usize>,
+    monitor: &Monitor,
+) -> io::Result<()> {
+    if indices.is_empty() {
+        return Ok(());
+    }
+    pending.publish(root)?;
+    for index in indices.drain(..) {
+        let job = &mut jobs[index];
+        let name = job.name;
+        store::windows_serial(root, name, &mut io::sink())?;
+        complete(root, job, &[(name, Kind::Applied)], monitor)?;
+    }
+    Ok(())
 }

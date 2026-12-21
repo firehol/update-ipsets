@@ -346,7 +346,7 @@ From `ingester/`, use `nice -n 19 cargo test --locked --offline` and
 `nice -n 19 cargo clippy --locked --offline --all-targets -- -D warnings`.
 Run bounded jobs under the host's transient-unit procedure. The catalog
 checker tests use public catalog files and private temporary fixtures; no
-Go service installation or runtime configuration access is needed.
+Go service installation or access to production credentials is needed. The checker reads the public runtime health settings.
 Tests include the real catalog, mixed source/merge fragments, scalar
 argument spelling, and closed output pipes.
 
@@ -425,3 +425,17 @@ while subprocess crash tests are running.
   and provider replay tests. Check changed validators, redirects, partial
   responses, mixed component results, held readers and damaged predecessors.
   Measure the prebuilt process suite separately from compilation.
+
+### Rust history migration
+
+Run `cargo test --locked --offline --lib legacy_import` from ingester with
+private TMPDIR and the matching SDK worker. Compare source hashes and
+output ledgers before and after two recovery passes. Confirm the next
+update appends once. Never use a live history tree as a fixture.
+
+### Rust merge evaluation
+
+Use private fixtures for catalog redaction, policy snapshots, merge status,
+GeoIP-derived anonymous ranges, nested windows and interruption recovery.
+Run the catalog and daemon integration suites and the library tests serially
+with respect to Cargo rebuilds. Crash helpers relaunch the current executable.

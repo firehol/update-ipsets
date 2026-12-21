@@ -49,7 +49,7 @@ pub(super) fn publish(
     }
     sdk::close_reader(&mut recent)
 }
-fn receipt(parent: &FeedState, minutes: u64) -> Receipt {
+pub(super) fn receipt(parent: &FeedState, minutes: u64) -> Receipt {
     let hash = crate::hash::hex(&Sha256::digest(
         format!(
             "window:{}:{}:{}",
@@ -92,6 +92,7 @@ pub(crate) fn build(root: &Root, parent: FeedName, diagnostics: &mut impl Write)
             files::read_json(&intent_path)?
         } else {
             let intent = Intent {
+                derived: false,
                 id: Identity {
                     feed: name,
                     stamp: receipt.stamp,

@@ -31,9 +31,9 @@ Merges compose from their enabled inputs. Disabling an input changes merge behav
 | **Additive input disabled** | The input is excluded from composition. If no additive inputs remain eligible, the merge is operationally disabled. |
 | **Subtractive input disabled** | The merge **fails composition**. This is a safety behavior — it prevents the published set from silently broadening. |
 
-A subtractive input that is disabled, archived, unmaintained, or missing causes the merge to fail rather than producing a broader set than intended.
+When at least one additive input is eligible, a disabled exclusion or one without a usable saved list blocks publication. The previous result stays in place.
 
-Health exclusion is role-sensitive: archived or unmaintained additive inputs are skipped, while archived or unmaintained subtractive inputs fail the merge as a safety stop.
+Archived or unmaintained additive feeds are skipped. An enabled exclusion still removes addresses using its saved list when the feed is archived, unmaintained or failing. The Rust merge result includes a warning identifying the feed and its health issue.
 
 ## Artifact parents and children
 

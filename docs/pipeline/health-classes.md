@@ -46,7 +46,7 @@ Archived feeds disable their public download URLs (raw feed body, upstream sourc
 
 When an additive merge input feed is `unmaintained` or `archived`, it is excluded from merge composition. This prevents stale inputs from poisoning the merged set.
 
-Subtractive inputs that are disabled, archived, unmaintained, or missing cause the merge to **fail composition** rather than silently broadening the published set. This is a safety behavior.
+When at least one additive input is eligible, a disabled exclusion or one without a usable saved list blocks publication. The previous result stays in place. An enabled exclusion still removes addresses using its saved list when the feed is archived, unmaintained or failing. The Rust merge result includes a warning identifying the feed and its health issue.
 
 ## See also
 

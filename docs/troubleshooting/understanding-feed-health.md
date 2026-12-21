@@ -57,9 +57,9 @@ Health directly influences merge composition:
 
 - `archived` additive inputs are excluded from merge composition
 - `unmaintained` additive inputs are excluded from merge composition
-- A disabled, archived, unmaintained, or missing subtractive input fails the merge rather than broadening the output
+- When at least one additive input is eligible, a disabled exclusion or one without a usable saved list blocks publication. The previous result stays in place.
 
-This is a safety feature. If a subtractive input (exclusion list) becomes unavailable, the merge stops rather than publishing a set that is broader than configured.
+An enabled exclusion still removes addresses using its saved list when the feed is archived, unmaintained or failing. The Rust merge result includes a warning identifying the feed and its health issue.
 
 ## Checking health
 

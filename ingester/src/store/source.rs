@@ -64,11 +64,7 @@ pub(super) fn publish<S: RangeSource<AddressRange<Ipv4Key>>>(
     source: &mut S,
     rejected: &Cell<Option<&'static str>>,
 ) -> std::io::Result<()> {
-    if iprange_livedb::creator_only_requested() {
-        return Err(std::io::Error::other(
-            "IPRANGE_CREATOR_ONLY conflicts with ingester shared-read policy",
-        ));
-    }
+    sdk::require_shared_read()?;
     let counters_path = paths.apply.join("filter.json");
     let mut counters = FilterCounts::default();
     files::json(&counters_path, &counters)?;

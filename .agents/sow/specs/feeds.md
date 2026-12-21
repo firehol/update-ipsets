@@ -326,16 +326,15 @@ the parent's health.
 
 ### Merges
 
-A merge MUST be evaluated only against inputs that are both:
+Additive inputs MUST be enabled and neither archived nor unmaintained.
+With at least one eligible additive input, every configured exclusion is
+required. A disabled exclusion or one without a usable committed body MUST
+block composition. Keep the previously published result in that case.
 
-- currently enabled
-- not currently excluded from merge composition by health policy
-  (`archived` and `unmaintained`)
-
-Configured subtractive inputs are hard dependencies for any merge that has at
-least one eligible additive input. A subtractive input that is disabled,
-archived, unmaintained, or missing MUST fail composition rather than silently
-broadening the published set.
+An enabled exclusion with a usable committed body MUST still be subtracted
+when archived, unmaintained or currently failing. Attach a warning to the
+merge identifying the input, its health issue and the use of its saved data.
+Clear the warning when the issue resolves.
 
 If any currently eligible input lacks a durable local canonical feed body, the
 merge composition attempt MUST fail.

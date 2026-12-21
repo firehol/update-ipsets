@@ -10,6 +10,7 @@ pub fn recover(
     validate_namespace(catalog)?;
     crate::acquire::recover_artifacts(root)?;
     crate::provider::recover(root)?;
+    batch::recover(root, diagnostics)?;
     let feeds = root.path().join("state/feeds");
     if feeds.try_exists()? {
         for feed in names(&feeds)? {

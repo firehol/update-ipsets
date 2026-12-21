@@ -568,10 +568,11 @@ The pipeline MUST route feed families like this:
   inputs)`
 - a missing enabled additive or subtractive merge input is a downloader-stage
   failure, not processing-stage work
-- archived, unmaintained, or currently failing subtractive source feeds MUST
-  still be applied when their durable local canonical body exists. Skipping a
-  configured subtraction because its health is old would broaden the merge
-  output.
+- enabled archived, unmaintained or currently failing exclusions MUST still
+  be subtracted when their committed body is usable. Attach a warning to
+  the merge with the input name, health issue and use of saved data. Clear
+  it on recovery. Disabled or unusable exclusions block composition when
+  at least one additive input is eligible.
 
 ### Artifact parents and children
 

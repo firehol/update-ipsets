@@ -39,6 +39,7 @@ struct Snapshot {
     address: String,
     active: Vec<String>,
     feeds: BTreeMap<String, Row>,
+    merges: BTreeMap<String, crate::merge::Composition>,
     dropped_logs: u64,
     oldest_due: Option<u64>,
     overdue_seconds: u64,
@@ -167,9 +168,34 @@ pub fn run(
     reporter.report(phase, &[])?;
     result
 }
+fn compose(
+    root: &mut Root,
+    catalog: &Catalog,
+    jobs: &[Job],
+    reporter: &Reporter,
+) -> io::Result<Option<u64>> {
+    if catalog.merges.is_empty() {
+        return Ok(None);
+    }
+    let time = now()?;
+    let failures = jobs
+        .iter()
+        .flat_map(Job::rows)
+        .filter_map(|(name, row)| row.failure_since.map(|v| (name.to_owned(), v)))
+        .collect();
+    let report = store::refresh_merges(root, catalog, time, &failures)?;
+    reporter
+        .snapshot
+        .lock()
+        .map_err(|_| io::Error::other("status unavailable"))?
+        .merges = report.merges;
+    reporter.report("running", jobs)?;
+    Ok(report.retry.then_some(time + 1))
+}
 fn serve(root: &mut Root, catalog: &Catalog, reporter: &Reporter) -> io::Result<()> {
     store::recover(root, catalog, &mut io::sink())?;
     let mut jobs = schedule::load(root, catalog, now()?)?;
+    let mut retry = compose(root, catalog, &jobs, reporter)?;
     reporter.report("running", &jobs)?;
     reporter.monitor.event("running", None, now()?);
     while !reporter.stop.load(Relaxed) {
@@ -177,6 +203,9 @@ fn serve(root: &mut Root, catalog: &Catalog, reporter: &Reporter) -> io::Result<
         jobs.sort_by_key(|j| (j.due().unwrap_or(u64::MAX), j.name));
         let due = jobs.partition_point(|j| j.due().is_some_and(|t| t <= time));
         if due == 0 {
+            if retry.is_some_and(|t| t <= time) {
+                retry = compose(root, catalog, &jobs, reporter)?;
+            }
             thread::sleep(Duration::from_millis(100));
             continue;
         }
@@ -185,22 +214,16 @@ fn serve(root: &mut Root, catalog: &Catalog, reporter: &Reporter) -> io::Result<
         while !ready.is_empty() && !reporter.stop.load(Relaxed) {
             let count = ready
                 .iter()
-                .take(4)
                 .take_while(|j| !j.provider && j.children.is_empty())
                 .count()
                 .max(1);
             let (batch, rest) = ready.split_at_mut(count);
             ready = rest;
-            let time = now()?;
-            for job in batch.iter_mut() {
-                job.begin(root, time)?;
-                reporter
-                    .monitor
-                    .event("started", Some(job.name.as_str()), time);
-            }
-            reporter.report("running", batch)?;
             dispatch::run(root, catalog, batch, reporter)?;
             reporter.report("running", batch)?;
+        }
+        if !reporter.stop.load(Relaxed) {
+            retry = compose(root, catalog, &jobs, reporter)?;
         }
     }
     reporter.report("stopping", &jobs)

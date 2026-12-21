@@ -48,7 +48,7 @@ Examples:
 
 A merge-derived feed cannot complete because a required parent input is unavailable.
 
-**What happened:** the merge needs usable additive parents (feeds it includes) and all configured subtractive parents (feeds it excludes). If a required body is missing, or if a subtractive parent is disabled, archived, or unmaintained, the merge cannot safely compose its output. Publishing without a subtractive parent would broaden the result unexpectedly.
+**What happened** — A required feed body is missing or an exclusion is disabled. An enabled exclusion still removes addresses using its saved list when the feed is archived, unmaintained or failing. The Rust merge result includes a warning identifying the feed and its health issue.
 
 **What to do:** the daemon queues a recheck of the blocked parent first. Once the parent has a fresh local body, the merge can reprocess.
 

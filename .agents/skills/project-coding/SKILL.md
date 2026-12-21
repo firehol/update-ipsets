@@ -360,6 +360,8 @@ description: "Go, React, config, and repo conventions for update-ipsets. MUST be
 
 ## Experimental Rust ingester
 
+- Load runtime health thresholds once with the catalog. Never log raw YAML errors or use runtime credentials. Merge lookups must use the in-memory policy.
+
 - `ingester/` is an independent crate with path dependencies on sibling iprange.
   Follow SOW-0128 and `specs/ingester.md` under the SOW directory.
 - Run Cargo from `ingester/`; its local configuration shares the SDK target.

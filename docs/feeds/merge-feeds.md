@@ -74,11 +74,11 @@ This merge takes `fullbogons` and removes `bogons`, producing "unassigned but al
 
 Archived and unmaintained additive inputs are excluded from merge composition automatically. This prevents stale or dead feeds from polluting the merge output.
 
-If an additive input feed transitions to one of these health states, the merge excludes it on the next composition cycle. If a subtractive input transitions to one of these health states, the merge fails instead; publishing without the exclusion would broaden the output.
+An enabled exclusion still removes addresses using its saved list when the feed is archived, unmaintained or failing. The Rust merge result includes a warning identifying the feed and its health issue.
 
 ## Safety: subtractive input missing
 
-If any configured subtractive input is disabled, archived, unmaintained, or missing, the merge composition fails rather than publishes a broader-than-configured set. This is a deliberate safety measure — without the exclusion, the merge output would silently include ranges that the operator expected to be removed.
+When at least one additive input is eligible, a disabled exclusion or one without a usable saved list blocks publication. The previous result stays in place. Omitting the exclusion could include ranges the operator expected to be removed.
 
 The merge waits for the next cadence tick or an explicit operator action (enable/reprocess) to retry.
 

@@ -9,6 +9,7 @@ pub mod fetch;
 mod hash;
 pub mod layout;
 pub mod log;
+pub mod merge;
 pub mod parse;
 pub mod pass;
 pub mod provider;

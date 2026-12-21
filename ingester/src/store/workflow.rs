@@ -14,7 +14,7 @@ pub(super) fn first_seen(
         if journal.id != intent.id {
             return Err(io::Error::other("removal journal identity mismatch"));
         }
-        sdk::metadata(&mut writer, metadata.as_deref().expect("matching metadata"))?;
+        File::open(&paths.first)?.sync_all()?;
         sdk::close(&mut writer)?;
         return Ok(journal);
     }
@@ -23,7 +23,7 @@ pub(super) fn first_seen(
     let mut removed_writer = sdk::writer(&removals)?;
     let mut replacement =
         sdk::check(removed_writer.begin_direct_replacement(&sdk::cancellation()))?;
-    let mut rows = File::create(paths.apply.join("retention.rows"))?;
+    let mut rows = io::BufWriter::new(File::create(paths.apply.join("retention.rows"))?);
     let mut refresh =
         sdk::check(writer.begin_first_seen_refresh(intent.receipt.stamp, &sdk::cancellation()))?;
     sdk::check(refresh.add_ranges_v4(&mut sdk::check(
@@ -55,14 +55,25 @@ pub(super) fn first_seen(
         };
     let finished = sdk::check(refresh.finish_input_with_removals_v4(&mut sink))?;
     let report = *finished.report();
-    rows.sync_all()?;
+    // Only the checksummed retention batch is replayed.
+    rows.flush()?;
     drop(rows);
     if !sdk::finish(sdk::check(replacement.finish_input())?, bytes)? {
         sdk::metadata(&mut removed_writer, bytes)?;
     }
     sdk::close(&mut removed_writer)?;
     let counts: Counts = files::read_json(&paths.apply.join("parse.json"))?;
+    let prior = paths.dir.join("feed.json");
+    let observations = if prior.try_exists()? {
+        files::read_json::<FeedState>(&prior)?
+            .observations
+            .max(1)
+            .saturating_add(1)
+    } else {
+        1
+    };
     let state = FeedState {
+        observations,
         receipt: intent.receipt.clone(),
         counts,
         filtered: if intent.id.policy_version == 0 {
@@ -136,7 +147,7 @@ pub(super) fn recent(paths: &Paths, intent: &Intent, minutes: u64, bytes: &[u8])
     let mut writer = sdk::writer(&paths.recent)?;
     let metadata = sdk::check(writer.metadata_json())?;
     if decode_identity(metadata.clone())?.as_ref() == Some(&intent.id) {
-        sdk::metadata(&mut writer, metadata.as_deref().expect("matching metadata"))?;
+        File::open(&paths.recent)?.sync_all()?;
         return sdk::close(&mut writer);
     }
     let cutoff = intent.receipt.stamp.saturating_sub((minutes * 60) as u32);
@@ -165,15 +176,50 @@ pub(super) fn recent(paths: &Paths, intent: &Intent, minutes: u64, bytes: &[u8])
     sdk::committed(sdk::check(tx.commit())?)?;
     sdk::close(&mut writer)
 }
-pub(super) fn central(paths: &Paths, intent: &Intent, current: &ImmutableReader) -> io::Result<()> {
+fn changed_ranges(
+    path: &Path,
+    id: &Identity,
+    added: bool,
+    expected: u64,
+    mut apply: impl FnMut(Ipv4Key, Ipv4Key) -> io::Result<()>,
+) -> io::Result<()> {
+    if expected == 0 {
+        return Ok(());
+    }
+    let mut reader = sdk::reader(path)?;
+    if decode_identity(sdk::check(reader.metadata_json())?)?.as_ref() != Some(id) {
+        return Err(io::Error::other("central delta identity mismatch"));
+    }
+    let mut count = 0u64;
+    {
+        let mut source = sdk::check(reader.direct_range_source_v4())?;
+        while let Some(batch) = sdk::check(source.next_batch())? {
+            for r in batch {
+                // Strictly increasing observation stamps distinguish additions from survivors.
+                if added && r.value != id.stamp {
+                    continue;
+                }
+                apply(r.from, r.to)?;
+                count += u64::from(r.to.0) - u64::from(r.from.0) + 1;
+            }
+        }
+    }
+    sdk::close_reader(&mut reader)?;
+    if count != expected {
+        return Err(io::Error::other("central delta count mismatch"));
+    }
+    Ok(())
+}
+pub(super) fn central(entries: &[(&Paths, &Journal)]) -> io::Result<()> {
+    let Some(&(paths, _)) = entries.first() else {
+        return Ok(());
+    };
     sdk::ensure_live(
         &paths.central,
         ValueKind::Membership,
         sdk::tag(b"membership"),
     )?;
     let mut reader = sdk::reader(&paths.central)?;
-    let exists = sdk::check(reader.lookup_feed(paths.feed.as_str()))?.is_some();
-    sdk::close_reader(&mut reader)?;
     let mut writer = sdk::writer(&paths.central)?;
     let metadata = sdk::check(writer.metadata_json())?;
     let mut identities: BTreeMap<String, Identity> = metadata
@@ -181,27 +227,74 @@ pub(super) fn central(paths: &Paths, intent: &Intent, current: &ImmutableReader)
         .map(|b| serde_json::from_slice(b).map_err(io::Error::other))
         .transpose()?
         .unwrap_or_default();
-    if identities.get(paths.feed.as_str()) == Some(&intent.id) {
-        if !exists {
-            return Err(io::Error::other("central metadata names a missing feed"));
+    let mut published = 0;
+    for &(paths, journal) in entries {
+        let exists = sdk::check(reader.lookup_feed(paths.feed.as_str()))?.is_some();
+        if identities.get(paths.feed.as_str()) == Some(&journal.id) {
+            if !exists {
+                return Err(io::Error::other("central metadata names a missing feed"));
+            }
+            published += 1;
+            continue;
         }
-        sdk::metadata(&mut writer, metadata.as_deref().expect("matching metadata"))?;
+        let prior = paths.dir.join("feed.json");
+        let previous = if prior.try_exists()? {
+            Some(Identity::from_state(paths.feed, &files::read_json(&prior)?))
+        } else {
+            None
+        };
+        if exists != previous.is_some()
+            || identities.get(paths.feed.as_str()) != previous.as_ref()
+            || previous.is_some_and(|p| p.stamp >= journal.id.stamp)
+        {
+            return Err(io::Error::other("central predecessor mismatch"));
+        }
+        identities.insert(paths.feed.as_str().into(), journal.id.clone());
+    }
+    sdk::close_reader(&mut reader)?;
+    if published != 0 {
+        if published != entries.len() {
+            return Err(io::Error::other("partially published central batch"));
+        }
+        // An interrupted process may have written the header before its final sync.
+        File::open(&paths.central)?.sync_all()?;
         return sdk::close(&mut writer);
     }
-    identities.insert(paths.feed.as_str().into(), intent.id.clone());
     let bytes = serde_json::to_vec(&identities).map_err(io::Error::other)?;
-    let mut source = sdk::check(current.named_feed_source_v4(paths.feed.as_str()))?;
-    let finished = if exists {
-        let mut workflow = sdk::check(writer.begin_replace_feed(paths.feed, &sdk::cancellation()))?;
-        sdk::check(workflow.add_ranges_v4(&mut source))?;
-        sdk::check(workflow.finish_input())?
-    } else {
-        let mut workflow = sdk::check(writer.begin_create_feed(paths.feed, &sdk::cancellation()))?;
-        sdk::check(workflow.add_ranges_v4(&mut source))?;
-        sdk::check(workflow.finish_input())?
-    };
-    if !sdk::finish(finished, &bytes)? {
-        sdk::metadata(&mut writer, &bytes)?;
+    let mut tx = sdk::check(writer.begin_membership_transaction(&sdk::cancellation()))?;
+    for &(paths, journal) in entries {
+        let feed = sdk::check(tx.ensure_feed(paths.feed))?;
+        if journal.state.removed != 0 || journal.state.added != 0 {
+            let empty = sdk::check(tx.empty_membership())?;
+            let one = sdk::check(tx.add_feed(empty, feed))?;
+            for (path, operation, count) in [
+                (
+                    paths.apply.join("removals.ipv4.v4"),
+                    MembershipOperation::Difference,
+                    journal.state.removed,
+                ),
+                (
+                    paths.first.clone(),
+                    MembershipOperation::Union,
+                    journal.state.added,
+                ),
+            ] {
+                changed_ranges(
+                    &path,
+                    &journal.id,
+                    operation == MembershipOperation::Union,
+                    count,
+                    |from, to| {
+                        if !sdk::check(tx.apply_v4(from, to, one, operation))? {
+                            return Err(io::Error::other("central delta had no effect"));
+                        }
+                        Ok(())
+                    },
+                )?;
+            }
+        }
     }
+    sdk::check(tx.set_metadata_json(&bytes))?;
+    sdk::committed(sdk::check(tx.commit())?)?;
     sdk::close(&mut writer)
 }

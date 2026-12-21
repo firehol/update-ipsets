@@ -10,7 +10,7 @@ A merge feed composes its output from multiple parent feeds:
 output = union(additive parents) - union(subtractive parents)
 ```
 
-Additive parents are listed in the `sources` field. Subtractive parents are listed in the `exclude` field. Additive parents can be skipped when their health makes them ineligible, as long as at least one additive parent remains usable. Subtractive parents are stricter: if one is disabled, archived, unmaintained, or missing, the merge fails rather than broadening the output.
+The `sources` field lists additive inputs. The `exclude` field lists the feeds to subtract. When at least one additive input is eligible, a disabled exclusion or one without a usable saved list blocks publication. The previous result stays in place.
 
 ## Missing additive input
 
@@ -28,15 +28,15 @@ curl -X POST -u "$UPDATE_IPSETS_ADMIN_USER:$UPDATE_IPSETS_ADMIN_PASSWORD" http:/
 
 Once the parent has data, the merge succeeds on its next scheduled run.
 
-If all additive parents are missing or ineligible, the merge is operationally disabled. Fix the parents first.
+If no additive parent is eligible, composition is operationally disabled. An eligible parent with a missing body blocks composition.
 
 ## Missing subtractive input
 
-When a subtractive parent (exclusion list) is missing, disabled, archived, or unmaintained, the merge fails on purpose.
+When at least one additive input is eligible, a disabled exclusion or one without a usable saved list blocks publication. The previous result stays in place.
 
-**Why:** Publishing without the exclusion would broaden the merge output. The missing exclusions would let IPs through that the configuration intends to block.
+Publishing without a configured exclusion could add addresses that the operator intended to leave out.
 
-This is a safety feature, not a bug.
+An enabled exclusion still removes addresses using its saved list when the feed is archived, unmaintained or failing. The Rust merge result includes a warning identifying the feed and its health issue.
 
 **How to fix:** Recheck or re-enable the missing subtractive parent:
 
@@ -46,9 +46,9 @@ curl -X POST -u "$UPDATE_IPSETS_ADMIN_USER:$UPDATE_IPSETS_ADMIN_PASSWORD" http:/
 
 ## Health-excluded input
 
-Additive parents with health class `archived` or `unmaintained` are excluded from merge composition. Subtractive parents with the same health classes fail the merge as a safety stop.
+Archived and unmaintained additive parents are skipped. Enabled exclusions with saved data still apply.
 
-**What you see:** The admin UI shows the excluded parent with its health class and exclusion reason in the merge detail view.
+Check the affected parent’s health and the time of its last successful update.
 
 **How to fix:**
 

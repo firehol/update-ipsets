@@ -277,9 +277,11 @@ Rules:
 - if a merge has at least one currently eligible additive parent, any missing
   or disabled subtractive parent MUST be reported as a blocked input, because
   silently publishing without that subtraction would broaden the merge output
-- archived, unmaintained, or currently failing subtractive parents MUST still be
-  used when their durable local canonical body exists. Old health state does
-  not make a materialized subtraction unusable; absence of a usable body does.
+- enabled archived, unmaintained or currently failing exclusions MUST still
+  be subtracted when their committed body is usable. Attach a warning to
+  the merge with the input name, health issue and use of saved data. Clear
+  it on recovery. Disabled or unusable exclusions block composition when
+  at least one additive input is eligible.
 - missing durable bodies for required additive or subtractive parents SHOULD be
   reported as blocked inputs so recovery can recheck the parent before
   reprocessing the merge

@@ -4,7 +4,7 @@ use std::{env, ffi::OsString, io, path::Path, process::ExitCode};
 use update_ipsets_ingester::{
     acquire, catalog, fetch::Outcome, layout::Root, log, provider, store,
 };
-const USAGE: &str = "Usage: update-ipsets-ingester check-catalog --config <directory>\n       update-ipsets-ingester catalog-pass --config <directory> --root <directory>\n       update-ipsets-ingester ingest-once --config <directory> --root <directory> --feed <name>\n       update-ipsets-ingester recover --config <directory> --root <directory>\n       update-ipsets-ingester daemon --config <directory> --root <directory> [--status-bind <loopback:port>]";
+const USAGE: &str = "Usage: update-ipsets-ingester import-history --config <directory> --root <new-directory> --from <private-copy>\n       update-ipsets-ingester check-catalog --config <directory>\n       update-ipsets-ingester catalog-pass --config <directory> --root <directory>\n       update-ipsets-ingester ingest-once --config <directory> --root <directory> --feed <name>\n       update-ipsets-ingester recover --config <directory> --root <directory>\n       update-ipsets-ingester daemon --config <directory> --root <directory> [--status-bind <loopback:port>]";
 fn main() -> ExitCode {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
     if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
@@ -27,6 +27,11 @@ fn main() -> ExitCode {
         };
     }
     let valid = (args.len() == 3 && args[0] == "check-catalog" && args[1] == "--config")
+        || (args.len() == 7
+            && args[0] == "import-history"
+            && args[1] == "--config"
+            && args[3] == "--root"
+            && args[5] == "--from")
         || (args.len() == 5
             && (args[0] == "recover" || args[0] == "catalog-pass")
             && args[1] == "--config"
@@ -59,6 +64,10 @@ fn run(args: &[OsString]) -> Result<String, Box<dyn std::error::Error>> {
             catalog.sources.len(),
             catalog.merges.len()
         ));
+    }
+    if args[0] == "import-history" {
+        let n = store::import_history(&catalog, Path::new(&args[6]), Path::new(&args[4]))?;
+        return Ok(format!("Imported {n} feeds. See import.json"));
     }
     let selected = if args[0] == "ingest-once" {
         let name = args[6].to_str().ok_or("feed name must be UTF-8")?;

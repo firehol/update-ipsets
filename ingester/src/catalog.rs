@@ -1,4 +1,5 @@
 //! The ingester's retained subset of the existing YAML catalog.
+pub mod health;
 use iprange_livedb::FeedName;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{
@@ -9,6 +10,7 @@ use std::{
 
 #[derive(Debug, Default)]
 pub struct Catalog {
+    pub health: health::Policy,
     pub sources: BTreeMap<FeedName, Source>,
     pub merges: BTreeMap<FeedName, Merge>,
     pub artifacts: BTreeMap<FeedName, Artifact>,
@@ -16,6 +18,10 @@ pub struct Catalog {
 
 #[derive(Debug, Default, PartialEq, Serialize)]
 pub struct Source {
+    #[serde(skip)]
+    pub category: String,
+    #[serde(skip)]
+    pub exclude_from_unmaintained: bool,
     pub url: Option<String>,
     pub provider_inputs: Vec<crate::provider::Input>,
     /// Minutes; zero means run once. Missing values remain unspecified.
@@ -41,6 +47,10 @@ pub struct Artifact {
 
 #[derive(Deserialize)]
 struct RawSource {
+    #[serde(default)]
+    category: String,
+    #[serde(default)]
+    exclude_from_unmaintained: bool,
     url: Option<String>,
     #[serde(default)]
     provider_inputs: Vec<crate::provider::Input>,
@@ -61,6 +71,12 @@ struct RawSource {
 
 #[derive(Debug, Deserialize, PartialEq)]
 pub struct Merge {
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub exclude_from_unmaintained: bool,
+    #[serde(default, rename = "use")]
+    pub roles: Vec<String>,
     pub frequency: Option<u64>,
     #[serde(default)]
     pub history: Vec<u64>,
@@ -222,10 +238,13 @@ fn error(path: &Path, reason: &'static str) -> CatalogError {
     }
 }
 
-/// Reads sources/, merges/ and optional artifacts/. Runtime config is never opened.
+/// Reads sources/, merges/ and optional artifacts/. Read optional runtime health settings once.
 /// Sorted later files replace an entire same-named entry, as in the Go loader.
 pub fn load(root: &Path) -> Result<Catalog, CatalogError> {
-    let mut catalog = Catalog::default();
+    let mut catalog = Catalog {
+        health: health::Policy::load(root)?,
+        ..Catalog::default()
+    };
     let mut paths = Vec::new();
     for kind in ["sources", "merges"] {
         collect(&root.join(kind), &mut paths)?;
@@ -259,6 +278,8 @@ pub fn load(root: &Path) -> Result<Catalog, CatalogError> {
                 .map(|step| step.finish(&text, &path))
                 .collect::<Result<_, _>>()?;
             let source = Source {
+                category: source.category,
+                exclude_from_unmaintained: source.exclude_from_unmaintained,
                 url: source.url,
                 provider_inputs: source.provider_inputs,
                 frequency: source.frequency,

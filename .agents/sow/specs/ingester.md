@@ -98,6 +98,22 @@ measured from the parent's accepted stamp. Derived feeds have ordinary feed
 state and first-seen history. Catalog source/merge identities cannot collide
 with generated window names; ordinary application cannot replace derived state.
 The central membership database is `state/central/ipv4.v4`.
+Offline import publishes one union of the verified current sets, preserving
+feed names including empty sets. It opens one immutable reader per imported
+feed during this step, then closes the inputs and initializes the live database.
+Verify feed names and identity metadata before marking the import complete.
+
+When the latest file has timestamp zero, use the newest nonempty cohort
+date only if the cohort index matches the files and their combined ranges
+exactly match current membership. Emit a warning and record the date in
+`observation_from_cohorts`. Preserve the source timestamps and ledger rows.
+
+During updates, compare the central identity to the previous feed state.
+A matching target identity permits replay. Otherwise apply journaled removals
+and ranges first seen at the new observation stamp in a single membership
+transaction with the new identity. Check changed address counts against the
+journal. Unchanged membership needs only an identity update. Never reconstruct
+the whole central range tree for an individual feed.
 
 Per-feed `apply/` holds an immutable intent, parsing counts, a v4 removal
 report, and exact numeric append batches. Removal data and append offsets are
@@ -110,14 +126,8 @@ Accepted bodies are cached only after state application and removed from the
 inbox after a durable completion marker. Interrupted cleanup is repeatable.
 
 SDK operations have 64 MiB heap budgets, 262144-page output/private/growth
-limits, and four open files. Clean writer completion reclaims up to 256 retired
-transactions / 262144 pages, checks commit durability, then closes. Recovery
-and all application run under the retained root lock. These are starting
-resource bounds, not production throughput guarantees.
-
-Reclamation does not imply file-size stability: the SDK allocator may append
-reserve replacement pages even when data pages are reused. M1 records measured
-growth; it does not change the SDK allocator policy.
+limits, and four open files. The SDK recycles pages during writes. Check commit durability
+and close explicitly under the root lock.
 
 ## M2 normalized output policy and recovery identity
 
@@ -295,7 +305,7 @@ generation ceiling. Unknown residue or unresolved SDK publication stops mutation
 
 The daemon owns the root lock from recovery through shutdown. It loads a static
 catalog, schedules sources and artifact parents, and rebuilds windows with their
-parents. It schedules no merges. Each due round orders by deadline and name,
+parents. M5 adds dependency-driven merges after source rounds. Each due round orders by deadline and name,
 admits at most four independent ordinary acquisitions together and serializes
 all application work. A provider or artifact family runs alone. Failures of
 upstreams and rejected inputs settle independently. Uncertain local writes
@@ -310,7 +320,7 @@ halt further dispatch. SIGINT and SIGTERM drain admitted work.
   otherwise the nearest whole minute to one percent capped at ten minutes.
   Zero means materialize once. Retry at ceil(period / 16) minutes, doubled
   after each failure up to the period or 43,200 minutes, with a one-minute
-  floor. The Go health classifier is outside this daemon. Clock deferral
+  floor. M5 evaluates health for composition independently of retry scheduling. Clock deferral
   preserves failure count and uses the previous stamp plus one second.
 - The applied receipt and request digest gate validator and body-hash reuse.
   Keep both the previous and candidate bindings through rejection. Never
@@ -327,3 +337,131 @@ halt further dispatch. SIGINT and SIGTERM drain admitted work.
   Emit bounded JSON events without request values or diagnostics. Show progress
   and heartbeat separately, active names, per-feed attempts, deadlines, overdue
   age and dropped log count. The listener has no control operations.
+
+## Offline history import (SOW-0132)
+
+`import-history --config CONFIG --root NEW_ROOT --from PRIVATE_COPY` reads a
+frozen copy into a new private root. Preserve originals, verify hashes and
+reopen v4 stores before completing. Never advance the update clock from a
+ledger maximum. The parent latest mtime supplies the observation stamp.
+Preserve existing child membership and bind it to the parent receipt.
+Seed absent children without appending observations. Recovery must leave
+numeric series unchanged. The importer never performs scheduler cleanup.
+
+Prepare up to four disjoint families concurrently. Estimate each family
+by its largest parent or window latest file. One worker takes families
+of at least 4 MiB in descending size order, breaking ties in catalog order.
+Other workers share smaller families. The first worker joins them once
+its large queue is empty. A missing size hint counts as zero and never
+bypasses source validation. The threshold limits overlap, without imposing
+a hard memory bound. Each family processes its parent before its windows.
+Collect results in catalog order. Stream each raw file and ledger. Process
+complete ledger rows in 256 KiB blocks, carrying partial rows forward and
+growing the buffer for longer lines. Hash unmodified source bytes. Until
+the first edit that digest also describes the output. On an edit copy the
+prior digest state and hash the normalized bytes separately from then on.
+Each active feed can use one scoped helper to finish its three ledgers
+and raw copy while the family worker builds the databases. Transfer the
+original file handles through a queue holding at most four files. Sync
+each file and read it back to verify its length and digest. Sync the raw
+cache directory after verifying the raw copy. Close the queue and join
+the helper before syncing the feed directory, including ledger-only feeds.
+A failed sync, failed check or helper panic prevents publication.
+Use inclusive 32-bit endpoints for stored import spans. Widen to 64 bits
+before stepping past the final IPv4 address. Convert ranges to SDK records
+in batches of at most 1024.
+
+Under decision 63A, reject creator-only mode before creating the root,
+consistent with ordinary updates. Establish a durable incomplete marker and sync the
+new root's parent before building. Construct ordered membership and dated
+maps directly at exclusive final names. Build the central union once.
+Write ready reader tables and final ownership records once for all live
+databases. Never resume a partial tree. Online creation retains its
+provisional marker and recovery protocol.
+
+Sync each completed file on its original handle and verify stored ranges
+and metadata. Workers sync feed and raw cache directories, including
+ledger-only feeds. Serialize completed family audits to an unlinked scratch
+file. Keep each feed's name, offset, length and digest. Verify these entries
+while assembling and syncing the sorted report before the central build.
+After that build, up to four workers verify the report entries against
+their original digests before using their source paths. Rehash every
+original file, starting with the largest reports. Only then sync common
+directories bottom up before renaming the incomplete marker.
+Leave the marker in place if any preparation step fails.
+Release the root lock explicitly after syncing the completion marker.
+Report an unconfirmed handoff if either step fails after the rename.
+
+Write and verify each current set before processing its dated cohorts.
+Release the current set after replay unless child windows need it. Merge
+validated sorted groups of at least 524288 ranges directly. Validate the
+static dated directory inside the source once and accept only regular
+dated files from its listing. Reuse up to 64 KiB of read buffer between
+files. Count addresses during validation of the ordered, disjoint records. Keep source digests as 32 bytes until JSON
+serialization, preserving the original lowercase hex strings. Pair groups
+of 32768 to 524287 ranges across three levels, merging each batch of eight
+into the accumulated history. Merge early when the combined first-seen
+and repeated lists reach 524288 ranges. Fold in any remainder at the end.
+For smaller groups, sort up to 1048576 ranges per chunk using separate
+inclusive start and end arrays. Each endpoint and its timestamp use eight bytes together.
+Advance past an inclusive end in 64 bits. Keep the minimum date across chunks
+and the union of addresses covered more than once, including overlaps across
+chunk boundaries. The merged output still scales with distinct ranges.
+Compare raw counts per date before intersecting with current membership.
+When cohort and current coverage match exactly, reuse the cohort dates
+after replaying removals. In this case only the preceding snapshot is
+needed to detect removals. Equal counts alone do not prove equal coverage.
+Earliest cohort wins overlaps. Gaps use the uninterrupted observed suffix
+or latest, with estimates reported. Recent removals use the first absent
+observation after presence and a strict window cutoff. Report conflicting
+later snapshots separately. Originals remain authoritative for rollback.
+See the ingester README for report fields and incomplete root handling.
+
+## M5 merge eligibility (decision 55B)
+
+Use enabled additive inputs except archived or unmaintained ones. Without
+any eligible additive input, leave the merge disabled. Otherwise require
+every eligible body and every configured exclusion. Disabled exclusions
+and missing or unusable required bodies prevent replacing this merge only.
+
+Subtract the saved set of an enabled exclusion even if it is archived,
+unmaintained or failing. Attach a warning to the merge naming that input,
+the health issue and the use of saved data. Clear it on recovery.
+A warning alone must never invalidate a usable exclusion.
+
+## M5 configuration and publication
+
+Read the optional runtime.yaml once per catalog load. Retain only the
+single-observation grace, default healthy and risky cadence, archival
+threshold and per-category cadence pairs. Validate the pairs and category
+keys against a nonempty categories.yaml registry. Use Go defaults for
+omitted values. Error messages omit YAML values. A running process uses its
+startup policy until restart. Do not reread configuration during evaluation.
+
+Validate dependency order before processing. Reconcile at daemon startup
+and after due source rounds. Use the committed immutable IPv4 feeds and
+derive anonymous from available GeoIP providers. Record the fingerprint of
+included and subtracted names, revisions and window policy in the receipt.
+Avoid duplicate history for unchanged fingerprints. Defer non-advancing
+clocks. Verify scratch receipt before replay. Publish through the usual
+filter, history, central membership and window workflows. Expose status,
+blocked inputs and warnings under merges in the existing daemon snapshot.
+
+## Central publication batches
+
+Set `runtime.commit_batch_size` in runtime.yaml to a positive integer.
+The default of 1 publishes each accepted independent feed immediately.
+Larger values publish independent results together and flush incomplete
+groups before dependent work or the end of the round. Existing readers
+retain their snapshot. A new reader sees all completed batches and none
+of the pending batch. The offline import still switches as a single unit.
+The SDK reuses reader-safe pages in each write and trims the free tail
+after durable publication. No separate maintenance commit is required.
+
+A larger batch can wait for slower peers. The daemon checks shutdown before
+each wave of at most four downloads and publishes the prepared remainder on
+shutdown. The durable batch begins when the complete identity list is saved
+in `state/central/batch.json`. Earlier staged inputs have only individual
+intents and recover independently. Once the list is durable, recovery requires
+all central identities at their predecessors or all at the targets. Confirm
+publication before removing the list, finalizing feeds or starting windows.

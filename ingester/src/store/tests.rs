@@ -159,6 +159,49 @@ fn ranges(root: &Root, name: &str) -> Vec<(u32, u32)> {
     }
     out
 }
+fn assert_central(root: &Root) {
+    let mut reader = sdk::reader(&root.path().join("state/central/ipv4.v4")).unwrap();
+    let ids: BTreeMap<String, Identity> =
+        serde_json::from_slice(&reader.metadata_json().unwrap().unwrap()).unwrap();
+    for name in ["testfeed", "testfeed_1d", "testfeed_7d"] {
+        let feed = FeedName::new(name).unwrap();
+        assert_eq!(
+            ids[name],
+            Identity::from_state(feed, &state(root, feed).unwrap().unwrap())
+        );
+        let mut source = reader.named_feed_source_v4(name).unwrap();
+        let mut actual = vec![];
+        while let Some(batch) = source.next_batch().unwrap() {
+            actual.extend(batch.iter().map(|r| (r.from.0, r.to.0)));
+        }
+        assert_eq!(actual, ranges(root, name), "{name}");
+    }
+    sdk::close_reader(&mut reader).unwrap();
+}
+
+#[test]
+fn central_import_empty_and_ipv4_endpoints() {
+    let tmp = Fixture::new();
+    let base = tmp.0.join("legacy");
+    let lib = base.join("lib/testfeed");
+    fs::create_dir_all(&lib).unwrap();
+    fs::write(lib.join("latest"), []).unwrap();
+    File::open(lib.join("latest"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(200000))
+        .unwrap();
+    let out = tmp.0.join("new");
+    assert_eq!(import_history(&catalog(), &base, &out).unwrap(), 3);
+    let mut root = Root::open(&out).unwrap();
+    assert_central(&root);
+    for (stamp, body) in [
+        (200001, "0.0.0.0\n255.255.255.255\n"),
+        (200002, "1.2.3.4\n"),
+    ] {
+        run(&mut root, stamp, body);
+        assert_central(&root);
+    }
+}
 fn snapshot(root: &Root) -> BTreeMap<String, Vec<u8>> {
     let mut result = BTreeMap::new();
     for name in ["testfeed", "testfeed_1d", "testfeed_7d"] {
@@ -254,6 +297,7 @@ fn updates_windows_and_unchanged_membership() {
     assert_eq!(ranges(&root, "testfeed_1d"), vec![(0x01000001, 0x01000003)]);
     let same = run(&mut root, 207200, "1.0.0.2\n1.0.0.3\n# changed body\n");
     assert_eq!((same.added, same.removed), (0, 0));
+    assert_central(&root);
     run(&mut root, 293600, "1.0.0.2\n1.0.0.3\n");
     assert_eq!(ranges(&root, "testfeed_1d"), vec![(0x01000002, 0x01000003)]);
     assert_eq!(ranges(&root, "testfeed_7d"), vec![(0x01000001, 0x01000003)]);
@@ -275,14 +319,21 @@ fn crash_helper() {
 }
 #[test]
 fn process_crashes_replay_without_duplicate_history() {
-    let initial = (1..40)
+    let initial = (1..1202u32)
         .step_by(2)
-        .map(|n| format!("1.0.0.{n}\n"))
+        .map(|n| format!("{}\n", std::net::Ipv4Addr::from(0x01000000u32 + n)))
         .collect::<String>();
     let baseline = Fixture::new();
     let mut root = Root::open(&baseline.0).unwrap();
     run(&mut root, 200000, &initial);
+    let retention_len = |root: &Root| {
+        fs::metadata(root.path().join("state/feeds/testfeed/retention.csv"))
+            .unwrap()
+            .len()
+    };
+    let before = retention_len(&root);
     run(&mut root, 203600, "1.0.0.3\n1.0.0.5\n");
+    let complete = retention_len(&root);
     let expected = snapshot(&root);
     for point in [
         "intent.pending",
@@ -312,6 +363,13 @@ fn process_crashes_replay_without_duplicate_history() {
             .unwrap();
         assert_eq!(status.code(), Some(86), "{point}");
         let mut root = Root::open(&f.0).unwrap();
+        if point == "ledger.retention.csv.partial" {
+            let partial = retention_len(&root);
+            assert!(
+                before < partial && partial < complete,
+                "{before} < {partial} < {complete}"
+            );
+        }
         recover(&mut root, &catalog(), &mut io::sink()).unwrap_or_else(|e| panic!("{point}: {e}"));
         assert_eq!(expected, snapshot(&root), "{point}");
         recover(&mut root, &catalog(), &mut io::sink()).unwrap();
@@ -580,6 +638,7 @@ fn corruption_and_published_updates_cannot_be_quarantined() {
     assert!(!root.path().join("state/feeds/testfeed/quarantine").exists());
     let paths = Paths::new(&root, feed()).unwrap();
     let intent = Intent {
+        derived: false,
         id: Identity {
             feed: feed().as_str().into(),
             stamp: state.receipt.stamp,
@@ -604,6 +663,7 @@ fn rejection_marker_conflict_preserves_accepted_evidence() {
     let paths = Paths::new(&root, feed()).unwrap();
     let receipt: Receipt = files::read_json(&paths.inbox.join("receipt.json")).unwrap();
     let accepted = Intent {
+        derived: false,
         id: Identity {
             feed: feed().as_str().into(),
             stamp: receipt.stamp,
@@ -786,4 +846,511 @@ fn bare_inbox_replay_preserves_accepted_policy() {
         .unwrap();
     recover(&mut root, &catalog(), &mut io::sink()).unwrap();
     assert!(state(&root, feed()).unwrap().unwrap().history.is_empty());
+}
+
+fn legacy_range(p: PathBuf, l: u32, h: u32) {
+    let mut bytes=format!("iprange binary format v1.0\noptimized\nrecord size 8\nrecords 1\nbytes 12\nlines 1\nunique ips {}\n",h-l+1).into_bytes();
+    for x in [0x1a2b3c4d, l, h] {
+        bytes.extend(x.to_be_bytes())
+    }
+    fs::write(p, bytes).unwrap()
+}
+
+#[test]
+fn epoch_observation_requires_exact_cohort_coverage() {
+    let tmp = Fixture::new();
+    let base = tmp.0.join("legacy");
+    let lib = base.join("lib/testfeed");
+    fs::create_dir_all(lib.join("new")).unwrap();
+    legacy_range(lib.join("latest"), 1, 5);
+    File::open(lib.join("latest"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    legacy_range(lib.join("new/100"), 1, 2);
+    legacy_range(lib.join("new/200"), 4, 6);
+    fs::write(
+        lib.join("retention_cohorts.csv"),
+        "date_added,ips\n100,2\n200,3\n",
+    )
+    .unwrap();
+    let wrong = tmp.0.join("wrong");
+    assert!(import_history(&catalog(), &base, &wrong).is_err());
+    assert!(Root::open(&wrong).is_err());
+    legacy_range(lib.join("new/200"), 3, 5);
+    let out = tmp.0.join("ok");
+    import_history(&catalog(), &base, &out).unwrap();
+    let report: serde_json::Value = files::read_json(&out.join("import.json")).unwrap();
+    assert_eq!(report["testfeed"]["observation_from_cohorts"], 200);
+    assert_eq!(
+        report["testfeed"]["resolved"],
+        serde_json::json!({"100":2,"200":3})
+    );
+    let root = Root::open(&out).unwrap();
+    assert_eq!(state(&root, feed()).unwrap().unwrap().receipt.stamp, 200);
+    assert_central(&root);
+}
+#[test]
+fn legacy_import_continues_history() {
+    let tmp = Fixture::new();
+    let base = tmp.0.join("legacy");
+    let out = tmp.0.join("new");
+    let lib = base.join("lib/testfeed");
+    let hist = base.join("data/history/testfeed");
+    fs::create_dir_all(lib.join("new")).unwrap();
+    fs::create_dir_all(&hist).unwrap();
+    legacy_range(lib.join("latest"), 1, 5);
+    File::open(lib.join("latest"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(200000))
+        .unwrap();
+    legacy_range(lib.join("new/100"), 1, 2);
+    legacy_range(lib.join("new/200.set"), 2, 3);
+    legacy_range(hist.join("1970-01-03.set"), 1, 8);
+    legacy_range(hist.join("180000.set"), 1, 3);
+    legacy_range(hist.join("190000.set"), 1, 4);
+    fs::write(base.join("data/testfeed.source"), b"raw").unwrap();
+    fs::write(lib.join("retention_cohorts.csv"), "date_added,ips\n100,3\n").unwrap();
+    let rows = format!(
+        "DateTime,Entries,UniqueIPs\n{}\x00\x00200000,1,5",
+        "100,1,2\n".repeat(20000)
+    );
+    fs::write(lib.join("history.csv"), &rows).unwrap();
+    let before = ledger::digest(&lib.join("history.csv")).unwrap();
+    assert!(import_history(&catalog(), &base, &base.join("nested")).is_err());
+    assert_eq!(import_history(&catalog(), &base, &out).unwrap(), 3);
+    assert!(import_history(&catalog(), &base, &out).is_err());
+    let report: serde_json::Value = files::read_json(&out.join("import.json")).unwrap();
+    let a = &report["testfeed"];
+    assert_eq!(
+        a["resolved"],
+        serde_json::json!({"100":2,"200":1,"190000":1,"200000":1})
+    );
+    assert_eq!(a["padded_timestamps"], 1);
+    assert_eq!(a["overlapping"], 1);
+    assert_eq!(a["estimated"], 2);
+    assert_eq!(a["latest_only"], 1);
+    assert_eq!(a["index_matches"], false);
+    assert_eq!(
+        fs::read(out.join("spool/cache/testfeed/body")).unwrap(),
+        b"raw"
+    );
+    let mut root = Root::open(&out).unwrap();
+    for _ in 0..2 {
+        recover(&mut root, &catalog(), &mut io::sink()).unwrap();
+    }
+    assert_central(&root);
+    assert_eq!(ranges(&root, "testfeed_1d"), vec![(1, 8)]);
+    assert!(!out.join("state/feeds/testfeed_1d/history.csv").exists());
+    let dir = out.join("state/feeds/testfeed");
+    assert_eq!(
+        fs::read_to_string(dir.join("history.csv")).unwrap(),
+        format!("{rows}\n")
+    );
+    let next = run(&mut root, 200001, "0.0.0.1\n");
+    assert_eq!(next.removed, 4);
+    assert_central(&root);
+    assert_eq!(
+        fs::read_to_string(dir.join("history.csv")).unwrap(),
+        format!("{rows}\n200001,1,1\n")
+    );
+    assert!(fs::read_to_string(dir.join("retention.csv"))
+        .unwrap()
+        .contains("200001,190000,3,1"));
+    assert_eq!(ledger::digest(&lib.join("history.csv")).unwrap(), before);
+    fs::write(lib.join("latest"), "broken").unwrap();
+    let partial = tmp.0.join("partial");
+    assert!(import_history(&catalog(), &base, &partial).is_err());
+    assert!(Root::open(&partial).is_err());
+}
+
+#[test]
+fn merge_saved_exclusion_warning() {
+    use crate::merge::{Composition, Health, Input, Status};
+    let f = Fixture::new();
+    let mut root = Root::open(&f.0).unwrap();
+    run(&mut root, 200000, "1.0.0.1\n1.0.0.2\n");
+    run(&mut root, 203600, "1.0.0.2\n");
+    let config = crate::catalog::Merge {
+        category: String::new(),
+        roles: vec![],
+        exclude_from_unmaintained: false,
+        frequency: None,
+        history: vec![],
+        ipv: Some("ipv4".into()),
+        sources: vec!["testfeed_1d".into()],
+        exclude: vec!["testfeed".into()],
+    };
+    let name = FeedName::new("merged").unwrap();
+    let evaluate = |enabled, usable, health| {
+        Composition::evaluate(name, &config, |n| {
+            Ok(if n == feed() {
+                Input {
+                    enabled,
+                    usable,
+                    health,
+                }
+            } else {
+                Input {
+                    enabled: true,
+                    usable: true,
+                    health: Health::Healthy,
+                }
+            })
+        })
+        .unwrap()
+    };
+    for health in [
+        Health::Archived,
+        Health::Unmaintained,
+        Health::Failing,
+        Health::Healthy,
+    ] {
+        let result = evaluate(true, true, health);
+        assert_eq!(result.status, Status::Ready);
+        assert_eq!(result.subtracted, ["testfeed"]);
+        assert_eq!(
+            result.warnings.len(),
+            usize::from(health != Health::Healthy)
+        );
+        if let Some(w) = result.warnings.first() {
+            assert_eq!(w.input, "testfeed");
+            assert_eq!(w.health, health)
+        }
+        let path = result.materialize(&mut root, b"{}").unwrap();
+        let reader = ImmutableReader::open(path).unwrap();
+        let mut source = reader.named_feed_source_v4("merged").unwrap();
+        let batch = source.next_batch().unwrap().unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!((batch[0].from.0, batch[0].to.0), (0x01000001, 0x01000001));
+        assert!(source.next_batch().unwrap().is_none());
+    }
+    for result in [
+        evaluate(false, true, Health::Archived),
+        evaluate(true, false, Health::Healthy),
+    ] {
+        assert_eq!(result.status, Status::Blocked);
+        assert!(result.materialize(&mut root, b"{}").is_err());
+    }
+    let disabled = Composition::evaluate(name, &config, |n| {
+        assert_ne!(n, feed());
+        Ok(Input {
+            enabled: true,
+            usable: true,
+            health: Health::Archived,
+        })
+    })
+    .unwrap();
+    assert_eq!(disabled.status, Status::Disabled);
+}
+
+#[test]
+fn merge_dependency_recovery_and_health() {
+    let f = Fixture::new();
+    let mut root = Root::open(&f.0).unwrap();
+    let mut c = catalog();
+    let name = |s: &str| FeedName::new(s).unwrap();
+    let add = |c: &mut crate::catalog::Catalog, n: &str, yaml: &str| {
+        c.merges
+            .insert(name(n), serde_saphyr::from_str(yaml).unwrap());
+    };
+    add(
+        &mut c,
+        "inner",
+        "sources: [testfeed_1d]\nexclude: [testfeed]\nhistory: [1440]",
+    );
+    add(&mut c, "combined", "sources: [inner, inner_1d]");
+    run(&mut root, 200000, "1.0.0.1\n1.0.0.2\n");
+    run(&mut root, 203600, "1.0.0.2\n");
+    let failures = BTreeMap::from([("testfeed".to_owned(), 203600)]);
+    let report = refresh_merges(&mut root, &c, 203600, &failures).unwrap();
+    assert_eq!(report.merges["inner"].warnings.len(), 1);
+    for n in ["inner", "inner_1d", "combined"] {
+        assert_eq!(ranges(&root, n), vec![(0x01000001, 0x01000001)])
+    }
+    let path = f.0.join("state/feeds/combined/history.csv");
+    let before = fs::read(&path).unwrap();
+    recover(&mut root, &c, &mut io::sink()).unwrap();
+    let report = refresh_merges(&mut root, &c, 203601, &BTreeMap::new()).unwrap();
+    assert!(report.merges["inner"].warnings.is_empty());
+    assert_eq!(fs::read(&path).unwrap(), before);
+    run(&mut root, 207200, "1.0.0.1\n1.0.0.2\n");
+    refresh_merges(&mut root, &c, 207200, &BTreeMap::new()).unwrap();
+    assert!(ranges(&root, "inner").is_empty());
+    assert_eq!(ranges(&root, "combined"), vec![(0x01000001, 0x01000001)]);
+    add(&mut c, "inner", "sources: [combined]");
+    assert!(validate_namespace(&c).is_err());
+}
+#[test]
+fn merge_real_dependency_graph() {
+    let c = crate::catalog::load(Path::new("../configs/firehol")).unwrap();
+    validate_namespace(&c).unwrap();
+    let f = Fixture::new();
+    let mut root = Root::open(&f.0).unwrap();
+    let report = refresh_merges(&mut root, &c, 1000, &BTreeMap::new()).unwrap();
+    assert_eq!(report.merges.len(), 13);
+    assert!(report
+        .merges
+        .values()
+        .all(|m| m.status == crate::merge::Status::Blocked));
+}
+
+fn merge_fixture_catalog() -> crate::catalog::Catalog {
+    let mut c = catalog();
+    c.merges.insert(
+        FeedName::new("derived").unwrap(),
+        serde_saphyr::from_str("sources: [testfeed]\nhistory: [1440]").unwrap(),
+    );
+    c
+}
+#[test]
+#[ignore = "merge crash helper"]
+fn merge_crash_helper() {
+    let p = std::env::var_os("INGESTER_TEST_ROOT").unwrap();
+    let mut root = Root::open(Path::new(&p)).unwrap();
+    refresh_merges(
+        &mut root,
+        &merge_fixture_catalog(),
+        200000,
+        &BTreeMap::new(),
+    )
+    .unwrap();
+}
+#[test]
+fn merge_crash_recovers_once() {
+    let f = Fixture::new();
+    let mut root = Root::open(&f.0).unwrap();
+    run(&mut root, 200000, "1.0.0.1\n");
+    drop(root);
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "store::tests::merge_crash_helper"])
+        .env("INGESTER_TEST_ROOT", &f.0)
+        .env("INGESTER_TEST_CRASH_AT", "merge.intent")
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(86));
+    let mut root = Root::open(&f.0).unwrap();
+    let c = merge_fixture_catalog();
+    for _ in 0..2 {
+        recover(&mut root, &c, &mut io::sink()).unwrap();
+        refresh_merges(&mut root, &c, 200001, &BTreeMap::new()).unwrap();
+    }
+    for n in ["derived", "derived_1d"] {
+        assert_eq!(ranges(&root, n), vec![(0x01000001, 0x01000001)]);
+        assert_eq!(
+            fs::read_to_string(f.0.join("state/feeds").join(n).join("history.csv"))
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
+    }
+}
+
+#[test]
+#[ignore = "subprocess crash helper"]
+fn central_batch_child() {
+    let path = std::env::var_os("INGESTER_TEST_ROOT").unwrap();
+    let root = Root::open(Path::new(&path)).unwrap();
+    let mut batch = Batch::default();
+    let mut source = config();
+    source.history.clear();
+    for name in ["testfeed", "peer"] {
+        batch
+            .stage(&root, FeedName::new(name).unwrap(), &source)
+            .unwrap();
+    }
+    checkpoint("batch.staged");
+    batch.publish(&root).unwrap();
+}
+
+#[test]
+fn central_batch_replays_both_sides_of_publication_once() {
+    for point in [
+        "batch.staged",
+        "batch.prepared",
+        "batch.published",
+        "feed_state",
+    ] {
+        let f = Fixture::new();
+        let root = Root::open(&f.0).unwrap();
+        enqueue(&root, 200000, "1.0.0.1\n1.0.0.2\n");
+        let inbox = root.path().join("spool/inbox");
+        fs::rename(inbox.join("testfeed"), inbox.join("peer")).unwrap();
+        enqueue(&root, 200000, "1.0.0.2\n1.0.0.3\n");
+        drop(root);
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "store::tests::central_batch_child"])
+            .env("INGESTER_TEST_ROOT", &f.0)
+            .env("INGESTER_TEST_CRASH_AT", point)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(86), "{point}");
+        let mut root = Root::open(&f.0).unwrap();
+        let mut c = catalog();
+        c.sources.insert(FeedName::new("peer").unwrap(), config());
+        for source in c.sources.values_mut() {
+            source.history.clear();
+        }
+        for _ in 0..2 {
+            recover(&mut root, &c, &mut io::sink()).unwrap();
+            let mut reader = sdk::reader(&root.path().join("state/central/ipv4.v4")).unwrap();
+            assert_eq!(
+                reader.info().unwrap().transaction_id,
+                if point == "batch.staged" { 3 } else { 2 },
+                "{point}"
+            );
+            for name in ["testfeed", "peer"] {
+                let mut source = reader.named_feed_source_v4(name).unwrap();
+                let mut actual = Vec::new();
+                while let Some(b) = source.next_batch().unwrap() {
+                    actual.extend(b.iter().map(|r| (r.from.0, r.to.0)));
+                }
+                assert_eq!(actual, ranges(&root, name));
+                assert!(!inbox.join(name).exists());
+            }
+            sdk::close_reader(&mut reader).unwrap();
+        }
+    }
+}
+
+#[test]
+fn parallel_import_preserves_ledger_only_feeds_and_fails_as_one_unit() {
+    let tmp = Fixture::new();
+    let base = tmp.0.join("legacy");
+    let mut catalog = crate::catalog::Catalog::default();
+    let history = b"DateTime,Entries,UniqueIPs\n100,1,1\n90,1,1\n";
+    for i in 0..6 {
+        let name = format!("family{i}");
+        let mut source = config();
+        source.history.clear();
+        catalog
+            .sources
+            .insert(FeedName::new(&name).unwrap(), source);
+        let lib = base.join("lib").join(name);
+        fs::create_dir_all(&lib).unwrap();
+        fs::write(lib.join("history.csv"), history).unwrap();
+        if i != 3 {
+            legacy_range(lib.join("latest"), i, i);
+        }
+    }
+    let out = tmp.0.join("new");
+    assert_eq!(import_history(&catalog, &base, &out).unwrap(), 5);
+    let audit: serde_json::Value = files::read_json(&out.join("import.json")).unwrap();
+    let root = Root::open(&out).unwrap();
+    for i in 0..6 {
+        let name = format!("family{i}");
+        let dir = out.join("state/feeds").join(&name);
+        assert_eq!(fs::read(dir.join("history.csv")).unwrap(), history);
+        assert_eq!(audit[&name]["ledgers"]["history.csv"][1], 1);
+        assert!(!dir.join("apply").exists());
+        assert_eq!(dir.join("feed.json").exists(), i != 3);
+        if i != 3 {
+            assert_eq!(ranges(&root, &name), [(i, i)]);
+        }
+    }
+    fs::write(base.join("lib/family4/latest"), b"broken").unwrap();
+    let failed = tmp.0.join("failed");
+    assert!(import_history(&catalog, &base, &failed).is_err());
+    assert!(failed.join("import.incomplete").exists());
+    assert!(!failed.join("state/central/ipv4.v4").exists());
+    assert!(Root::open(&failed).is_err());
+}
+
+#[test]
+fn import_streams_raw_and_preserves_ledger_line_rules() {
+    let tmp = Fixture::new();
+    let base = tmp.0.join("legacy");
+    let lib = base.join("lib/dshield");
+    fs::create_dir_all(&lib).unwrap();
+    fs::create_dir(base.join("data")).unwrap();
+    let raw = vec![0x81; 150_000];
+    fs::write(base.join("data/dshield.source"), &raw).unwrap();
+    let changes = b"DateTime,AddedIPs,RemovedIPs\r\n\r\n100,1,2\r\n90,3,4\r";
+    fs::write(lib.join("changesets.csv"), changes).unwrap();
+    let history = format!(
+        "DateTime,Entries,UniqueIPs\n11527305403,19,5120\n\0\x001527305404,{},1",
+        "2".repeat(600000)
+    );
+    fs::write(lib.join("history.csv"), &history).unwrap();
+    fs::write(lib.join("retention.csv"), []).unwrap();
+    let mut catalog = crate::catalog::Catalog::default();
+    let mut source = config();
+    source.history.clear();
+    catalog
+        .sources
+        .insert(FeedName::new("dshield").unwrap(), source);
+    let out = tmp.0.join("new");
+    assert_eq!(import_history(&catalog, &base, &out).unwrap(), 0);
+    let dir = out.join("state/feeds/dshield");
+    assert!(fs::read(out.join("spool/cache/dshield/body")).unwrap() == raw);
+    assert!(!dir.join("retention.csv").exists());
+    assert_eq!(
+        fs::read(dir.join("changesets.csv")).unwrap(),
+        b"DateTime,IPsAdded,IPsRemoved\n\n100,1,2\n90,3,4\r\n"
+    );
+    assert!(
+        fs::read_to_string(dir.join("history.csv")).unwrap()
+            == history.replace("11527305403", "1527305403") + "\n"
+    );
+    let audit: serde_json::Value = files::read_json(&out.join("import.json")).unwrap();
+    let a = &audit["dshield"];
+    assert_eq!(a["corrected"], 1);
+    assert_eq!(a["padded_timestamps"], 1);
+    assert_eq!(a["ledgers"]["changesets.csv"][1], 1);
+    for name in ["history.csv", "changesets.csv", "retention.csv"] {
+        assert_eq!(
+            a["source"][format!("lib/dshield/{name}")],
+            ledger::digest(&lib.join(name)).unwrap().1
+        );
+    }
+    fs::write(lib.join("changesets.csv"), b"header\n1,2,3\n2,3,\xff").unwrap();
+    let failed = tmp.0.join("failed");
+    assert!(import_history(&catalog, &base, &failed).is_err());
+    assert!(Root::open(&failed).is_err());
+}
+
+#[test]
+#[ignore]
+fn import_crash_helper() {
+    let dir = PathBuf::from(std::env::var_os("INGESTER_TEST_ROOT").unwrap());
+    let result = import_history(&catalog(), &dir.join("legacy"), &dir.join("new"));
+    if std::env::var_os("INGESTER_TEST_PRIVATE_MODE").is_some() {
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("IPRANGE_CREATOR_ONLY"));
+    } else {
+        result.unwrap();
+    }
+}
+
+#[test]
+fn completed_files_remain_inaccessible_until_import_handoff() {
+    let tmp = Fixture::new();
+    let lib = tmp.0.join("legacy/lib/testfeed");
+    fs::create_dir_all(&lib).unwrap();
+    legacy_range(lib.join("latest"), 1, 5);
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "store::tests::import_crash_helper"])
+        .env("INGESTER_TEST_ROOT", &tmp.0)
+        .env("INGESTER_TEST_PRIVATE_MODE", "1")
+        .env("IPRANGE_CREATOR_ONLY", "1")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(!tmp.0.join("new").exists());
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "store::tests::import_crash_helper"])
+        .env("INGESTER_TEST_ROOT", &tmp.0)
+        .env("INGESTER_TEST_CRASH_AT", "import.before_complete")
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(86));
+    let out = tmp.0.join("new");
+    assert!(out.join("import.json").is_file());
+    assert!(out.join("state/central/ipv4.v4.readers").is_file());
+    assert!(out.join("import.incomplete").is_file());
+    assert!(!out.join("import.complete").exists());
+    assert!(Root::open(&out).is_err());
 }

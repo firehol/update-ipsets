@@ -94,7 +94,7 @@ You will learn the key terms used throughout the update-ipsets documentation.
 
 **merge** — A synthetic feed composed from multiple other feeds. Produces `union(sources) - union(exclusions)`. Has its own cadence but does not fetch upstream directly.
 
-**merge exclusion** — The safety behavior where missing or unhealthy subtractive parents cause the merge to fail rather than publish a broader set.
+**merge exclusion** — A feed whose addresses are removed from the merged set. When at least one additive input is eligible, a disabled exclusion or one without a usable saved list blocks publication. The previous result stays in place.
 
 **missing input** — A condition where a feed or merge cannot proceed because required local data is not available.
 

@@ -27,6 +27,8 @@ pub(super) enum Status {
 #[derive(Serialize, Deserialize, Default, Debug, Clone)]
 pub(super) struct Row {
     pub status: Status,
+    #[serde(default)]
+    pub failure_since: Option<u64>,
     failures: u32,
     last_attempt: Option<u64>,
     last_success: Option<u64>,
@@ -97,6 +99,7 @@ impl Row {
         use ResultKind::*;
         self.status = match outcome {
             Applied | Unchanged => {
+                self.failure_since = None;
                 self.failures = 0;
                 self.last_success = Some(time);
                 if matches!(outcome, Applied) {
@@ -106,6 +109,7 @@ impl Row {
                 }
             }
             Failed | Unavailable => {
+                self.failure_since.get_or_insert(time);
                 self.failures = self.failures.saturating_add(1);
                 if matches!(outcome, Failed) {
                     Status::Failed

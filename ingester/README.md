@@ -4,7 +4,7 @@ This experimental command supports catalog checking, one-feed ingestion,
 a catalog pass, scheduled ingestion and crash recovery into a new private root. It supports IPv4 sources using
 processor pipelines and whole-day history windows. ASN and geolocation
 providers have a separate IPv4 and IPv6 import path.
-Legacy history import and service deployment remain outside this milestone.
+Offline legacy history import uses a separate new root. Service deployment remains outside this milestone.
 
 Requires Rust 1.89 or newer and a sibling `iprange` checkout containing
 `v4/rust/iprange-livedb` and `v4/rust/iprange-text`. The SDK retains its own
@@ -30,7 +30,11 @@ The checker reports source and merge counts. Exit status is 0 for success,
 The supplied directory must contain `sources/` and `merges/`; `artifacts/` is optional. YAML files
 are read recursively, in sorted path order; later files replace entire
 same-named entries within each catalog. Unknown fields are ignored.
-Runtime configuration is not read. Errors report a file and failure class
+At startup, the ingester reads optional `runtime.yaml` once. It retains only
+the feed health thresholds, including category overrides. A nonempty
+`categories.yaml` registry constrains those overrides. Missing settings use
+Go defaults. Restart to pick up configuration changes. Configuration errors
+report a file and failure class
 without echoing YAML values. Feed and merge-input names use the SDK rules.
 
 A successful check validates the retained fields and names. It does not
@@ -57,8 +61,8 @@ State lives under `state/feeds/<name>/` and `state/central/`. All IP data uses
 SDK v4 databases; CSV files contain numeric history, change and retention
 rows. `spool/inbox/` holds accepted bodies until application completes, and
 `spool/cache/` retains the latest accepted raw body. Keep the whole root when
-recovering; do not edit journals or databases by hand. There is no public
-serving integration or migration/import command.
+recovering; do not edit journals or databases by hand. The offline import command
+below requires a separate destination. There is no public serving integration.
 
 The matching SDK worker must be available alongside the executable for SDK
 operations that require it. Build it from the sibling Rust workspace with
@@ -88,8 +92,7 @@ from the repository's Go module and set `INGESTER_PROCESSOR_ORACLE` to the binar
 when running `cargo test --test processor_parity production_streaming_parity -- --ignored`.
 Artifact children use the configured buildzone parent, fetched once per pass with
 `rsync`. Supply credentials in `DRONEBL_RSYNC_PASSWORD` (or `RSYNC_PASSWORD`);
-missing credentials produce an unavailable outcome. The ingester does not load
-production runtime configuration or credentials.
+missing credentials produce an unavailable outcome. Runtime YAML credentials are ignored.
 
 Run one sequential catalog pass with:
 
@@ -229,3 +232,132 @@ before reuse and publish all supplied families together. The selected
 generation contains component downloads, receipts and processed family files.
 Provider statistics in `attempt.json` describe normalized ranges and freshness.
 They are separate from ordinary first-seen membership and numeric history.
+
+## Offline history import
+
+Use a frozen private copy with original file modification times, including
+`lib/<name>/latest`, `new/`, numeric CSVs, `data/<name>.source` and
+`data/history/<name>/*.set` where available. Run with the matching SDK worker.
+
+```
+update-ipsets-ingester import-history --config CONFIG --root NEW_ROOT --from PRIVATE_COPY
+```
+
+The destination must be absent and outside the copy. Leave
+`IPRANGE_CREATOR_ONLY` unset so later updates can share the databases.
+Never point a running service at either directory. The importer performs
+no downloads or cleanup.
+If interrupted, keep the incomplete directory isolated and retry with a fresh
+destination. Normal startup refuses a root marked `import.incomplete`.
+Rollback means continuing to use the unchanged original tree.
+
+The importer streams raw copies and numeric history files. It processes
+ledger rows in 256 KiB blocks that grow to accommodate longer rows.
+It writes unchanged blocks directly and verifies each completed ledger
+by reading it back.
+The importer prepares up to four independent feed families at a time.
+Each can use one helper to sync and verify completed ledgers and the raw
+copy while the main worker builds that feed's databases. Both must finish
+successfully before the importer syncs the feed directory.
+A family with a parent or window latest file of at least 4 MiB runs on
+one designated worker, largest family first. Smaller families can continue
+in parallel. This reduces peak memory but can slow imports consisting
+entirely of large families. File size is only a scheduling hint.
+Each parent finishes before its time windows. The importer merges large
+sorted cohorts directly, pairs medium cohorts in batches of up to
+eight and sorts small groups in chunks. It preserves
+the earliest date and counts each overlapping address once. A failed
+family leaves the entire root incomplete.
+
+Completed audits use temporary disk space under the destination spool.
+Allow space for a second copy of the report while writing import.json.
+The importer releases the temporary copy before building the central index.
+Up to four workers recheck the original files after that build.
+
+The importer writes each database directly into the private directory,
+syncs each file when finished and builds the central index once. It checks
+the stored data and source hashes, syncs the directories and publishes the
+whole import by renaming the marker to `import.complete`. If the final sync
+or lock release fails, keep the root isolated even if the marker is visible.
+
+Allow one open input file per feed during central index construction.
+Routine updates add or remove only changed ranges and commit the feed
+identity with them.
+Release builds of the ingester use thin link-time optimization.
+
+On a glibc host where the allocator retains large temporary buffers, the
+following optional invocation reduced peak resident memory on the full
+private fixture. Apply these settings only to this command. They do not
+set a memory limit. The final index build keeps its inputs and output mapped.
+On Linux it asks the kernel to release resident pages during the merge
+and checksum pass. It periodically repeats the request for earlier pages
+that dictionary lookups can bring back into memory. This can add CPU time.
+The filesystem cache can still retain those pages.
+
+```sh
+MALLOC_MMAP_THRESHOLD_=131072 MALLOC_TRIM_THRESHOLD_=131072 \
+  update-ipsets-ingester import-history --config CONFIG --root NEW_ROOT --from PRIVATE_COPY
+```
+
+Review private `import.json` before using the result. For each configured
+ordinary IPv4 feed, merge or window, compare `raw` cohort totals by timestamp
+with `index` and check `index_matches`. A missing index is null. The importer
+keeps the earliest overlapping date, records estimates separately and uses
+the latest observation when no continuous snapshot evidence exists.
+`resolved` counts unique current addresses. Ledger entries give the data row
+count, non-increasing timestamp count and output SHA-256. Source hashes are
+relative to the private copy. Rows retain their order and duplicates.
+When the latest file has timestamp zero, use the newest nonempty cohort
+date only if the cohort index matches the files and their combined ranges
+exactly match current membership. Emit a warning and record the date in
+`observation_from_cohorts`. Preserve the source timestamps and ledger rows.
+
+The confirmed DShield timestamp correction affects only the working copy.
+
+Check missing raw bodies, skipped dates, newer or conflicting observations,
+window differences and generated windows. A generated window can only cover
+the available snapshots. A missing snapshot tree yields current membership
+alone. Existing windows keep their saved membership. Numeric files without
+a latest set remain available without inventing a current feed. Unconfigured
+and typed provider inputs remain in the original archive. Import does not
+transfer Go scheduler health or enable automatic scheduling. Keep the
+originals and review archive status before any future cutover.
+
+## Experimental merge composition
+
+The Rust composition result lists included, subtracted and blocking inputs.
+An enabled exclusion with usable data remains in `subtracted` when archived,
+unmaintained or failing. Its entry in `warnings` names the feed, health
+condition and use of the last committed list. Recovery clears the warning
+on the next evaluation. A disabled or missing required exclusion blocks
+publication. See `merges` in the daemon status snapshot.
+
+The daemon evaluates dependencies on startup and after source rounds.
+A changed dependency fingerprint triggers composition in dependency order,
+including windows of other merges. Each merge uses the same history and
+recovery protocol as a source. The hidden `anonymous` input uses available
+IPv4 GeoIP anonymous-network ranges. If no provider is available, the
+affected merge waits. The one-shot catalog pass remains source-only.
+
+A disabled merge has no eligible additive inputs. A blocked merge lacks
+a required input. In either case the previous result remains available.
+A healthy exclusion clears an earlier warning on reevaluation without
+forcing another history entry. Leave `spool/merges` intact during recovery.
+
+## Central publication batches
+
+Set `runtime.commit_batch_size` in runtime.yaml to a positive integer.
+The default of 1 publishes each accepted independent feed immediately.
+Larger values publish independent results together and flush incomplete
+groups before dependent work or the end of the round. Existing readers
+retain their snapshot. A new reader sees all completed batches and none
+of the pending batch. The offline import still switches as a single unit.
+The SDK reuses reader-safe pages in each write and trims the free tail
+after durable publication. No separate maintenance commit is required.
+
+The setting controls independent scheduled feeds. For example, with a
+batch size of 5 and six accepted feeds, the first five share one central
+publication. The remaining feed publishes when the group ends. Downloads
+still run four at a time. Individual feed journals let recovery finish the
+history files after central publication. Provider updates, grouped source
+artifacts and derived results retain their own publication boundaries.
