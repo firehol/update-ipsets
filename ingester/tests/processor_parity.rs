@@ -253,7 +253,7 @@ fn production_streaming_parity() {
         &[],
         &archive(&[(
             "IP2PROXY-LITE-PX1.CSV",
-            b"16909060,16909060\n16909060,33752069\n",
+            b"+1,2\n1,+2\n16909060,16909060\n16909060,33752069\n",
         )]),
     );
     for name in ["hostname_resolve", "hostname_resolver"] {

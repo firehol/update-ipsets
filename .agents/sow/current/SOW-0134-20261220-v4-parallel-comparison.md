@@ -66,3 +66,13 @@ Status: needs-user-decision
 ## Outcome
 
 Pending.
+
+### 2026-12-21 cached input comparison
+
+The full private copy supplied 320 of 341 configured source bodies.
+Production Go and Rust initially differed on one PX1 archive. SOW-0129
+was reopened and the expanded CSV now streams through the existing limits.
+The final release comparison matched extraction bytes for all 320 available
+bodies. The 21 absent inputs remain gaps. This checks neither normalized
+membership for live revisions nor seven-day coverage. Decision 57 remains
+open and no timed observation has begun.

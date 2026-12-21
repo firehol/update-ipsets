@@ -161,7 +161,10 @@ New updates compose processor readers before address parsing. Streaming stages
 have a 500 MiB output limit; materialized input/output and individual records
 have a 64 MiB byte ceiling. These are serialized-buffer bounds, not a claim of
 64 MiB total process RSS. Document decoding and concurrent DNS carry additional
-working memory. M1 intents retain their original processing-before/after-limit
+working memory. The PX1 processor
+streams the selected CSV member through the 500 MiB stage limit.
+The ZIP input, individual CSV records and rendered output each retain
+the 64 MiB materialization limit. M1 intents retain their original processing-before/after-limit
 order through the legacy recovery route. No alternate IP normalization is used.
 
 All77 Go processor aliases have implementations, with an opt-in comparison test

@@ -261,60 +261,14 @@ impl Document {
                 }
             }
             Self::Csv(kind) => {
-                let unpacked = if *kind == "px1" {
-                    Some(unzip(input, "IP2PROXY-LITE-PX1.CSV")?)
+                if *kind == "px1" {
+                    with_zip_member(input, "IP2PROXY-LITE-PX1.CSV", |file| {
+                        // Only the archive and rendered output require materialization.
+                        let mut reader = io::BufReader::new(super::Reader::raw(file));
+                        csv_rows(kind, &mut reader, &mut out)
+                    })?;
                 } else {
-                    None
-                };
-                let mut reader = unpacked.as_deref().unwrap_or(input);
-                while let Some(row) = csv::record(&mut reader, false, false)? {
-                    match *kind {
-                        "cta" => {
-                            if let Some(value) = row.get(2) {
-                                emit(&mut out, value)?;
-                            }
-                        }
-                        "phishing" => {
-                            if let Some(value) = row.get(9) {
-                                let value = value
-                                    .iter()
-                                    .map(|&b| if b == b'|' { b'_' } else { b })
-                                    .collect::<Vec<_>>();
-                                emit(&mut out, &value)?;
-                            }
-                        }
-                        "client9" if row.len() >= 2 => {
-                            let a = trim(&row[0]);
-                            let b = trim(&row[1]);
-                            if !a.is_empty() && !b.is_empty() {
-                                let mut value = a.to_vec();
-                                value.push(b'-');
-                                value.extend_from_slice(b);
-                                emit(&mut out, &value)?;
-                            }
-                        }
-                        "px1" if row.len() >= 2 => {
-                            let number = |value: &[u8]| {
-                                std::str::from_utf8(trim(value))
-                                    .ok()
-                                    .and_then(|v| v.trim_matches('"').parse::<u32>().ok())
-                            };
-                            if let (Some(a), Some(b)) = (number(&row[0]), number(&row[1])) {
-                                let a = Ipv4Addr::from(a);
-                                let b = Ipv4Addr::from(b);
-                                emit(
-                                    &mut out,
-                                    if a == b {
-                                        a.to_string()
-                                    } else {
-                                        format!("{a}-{b}")
-                                    }
-                                    .as_bytes(),
-                                )?;
-                            }
-                        }
-                        _ => {}
-                    }
+                    csv_rows(kind, &mut &input[..], &mut out)?;
                 }
             }
             Self::Json(paths) => {
@@ -368,14 +322,77 @@ impl Document {
         Ok(out)
     }
 }
+fn csv_rows(kind: &str, reader: &mut impl io::BufRead, out: &mut Vec<u8>) -> io::Result<()> {
+    while let Some(row) = csv::record(reader, false, false)? {
+        match kind {
+            "cta" => {
+                if let Some(value) = row.get(2) {
+                    emit(out, value)?;
+                }
+            }
+            "phishing" => {
+                if let Some(value) = row.get(9) {
+                    let value = value
+                        .iter()
+                        .map(|&b| if b == b'|' { b'_' } else { b })
+                        .collect::<Vec<_>>();
+                    emit(out, &value)?;
+                }
+            }
+            "client9" if row.len() >= 2 => {
+                let a = trim(&row[0]);
+                let b = trim(&row[1]);
+                if !a.is_empty() && !b.is_empty() {
+                    let mut value = a.to_vec();
+                    value.push(b'-');
+                    value.extend_from_slice(b);
+                    emit(out, &value)?;
+                }
+            }
+            "px1" if row.len() >= 2 => {
+                let number = |value: &[u8]| {
+                    std::str::from_utf8(trim(value))
+                        .ok()
+                        .map(|v| v.trim_matches('"'))
+                        .filter(|v| v.bytes().all(|b| b.is_ascii_digit()))
+                        .and_then(|v| v.parse::<u32>().ok())
+                };
+                if let (Some(a), Some(b)) = (number(&row[0]), number(&row[1])) {
+                    let a = Ipv4Addr::from(a);
+                    let b = Ipv4Addr::from(b);
+                    emit(
+                        out,
+                        if a == b {
+                            a.to_string()
+                        } else {
+                            format!("{a}-{b}")
+                        }
+                        .as_bytes(),
+                    )?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn unzip(input: &[u8], name: &str) -> io::Result<Vec<u8>> {
+    with_zip_member(input, name, |mut file| read_bounded(&mut file))
+}
+
+fn with_zip_member<T>(
+    input: &[u8],
+    name: &str,
+    consume: impl FnOnce(&mut dyn Read) -> io::Result<T>,
+) -> io::Result<T> {
     let mut archive = zip::ZipArchive::new(Cursor::new(input)).map_err(|_| input_error())?;
     for index in 0..archive.len() {
         let mut file = archive.by_index(index).map_err(|_| input_error())?;
         if file.is_dir() || (!name.is_empty() && file.name_raw() != name.as_bytes()) {
             continue;
         }
-        return read_bounded(&mut file).map_err(|e| {
+        return consume(&mut file).map_err(|e| {
             if super::input_failure(&e).is_some() {
                 e
             } else {

@@ -86,7 +86,10 @@ M2 work adds processor support and static sources to `ingest-once`. The catalog
 checker now reads optional `artifacts/` definitions as well as sources/merges.
 Static sources use the same durable inbox and update-stamp rules as HTTP feeds.
 Document/record materialization is limited to 64 MiB; each expanded streaming stage
-to 500 MiB. These limits do not describe total process memory. The processor parity
+to 500 MiB. These limits do not describe total process memory. The PX1 processor
+streams the selected CSV member through the 500 MiB stage limit.
+The ZIP input, individual CSV records and rendered output each retain
+the 64 MiB materialization limit. The processor parity
 suite uses the actual Go `RunStream` implementation: build `tests/reference`
 from the repository's Go module and set `INGESTER_PROCESSOR_ORACLE` to the binary
 when running `cargo test --test processor_parity production_streaming_parity -- --ignored`.

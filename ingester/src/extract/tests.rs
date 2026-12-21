@@ -331,3 +331,34 @@ fn structured_decoder_resource_amplification() {
         0
     );
 }
+
+#[test]
+fn px1_reads_large_members_by_record_and_rejects_late_errors() {
+    use std::io::Write;
+    let archive = |count, tail: &[u8]| {
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        writer
+            .start_file(
+                "IP2PROXY-LITE-PX1.CSV",
+                zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated),
+            )
+            .unwrap();
+        let padding = [b'x'; 65536];
+        for _ in 0..count {
+            writer.write_all(b"1,2,").unwrap();
+            writer.write_all(&padding).unwrap();
+            writer.write_all(b"\n").unwrap();
+        }
+        writer.write_all(tail).unwrap();
+        writer.finish().unwrap().into_inner()
+    };
+    let name = "ip2location_ip2proxy_px1lite";
+    let count = MATERIALIZE_LIMIT / 65536;
+    let result = run(name, &[], &archive(count, b"+1,2\n1,+2\n3,3\n")).unwrap();
+    let mut expected = b"0.0.0.1-0.0.0.2\n".repeat(count);
+    expected.extend_from_slice(b"0.0.0.3\n");
+    assert_eq!(result, expected);
+    let error = run(name, &[], &archive(1, b"\"unclosed")).unwrap_err();
+    assert!(input_failure(&error).is_some());
+}
