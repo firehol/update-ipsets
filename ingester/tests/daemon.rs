@@ -689,3 +689,88 @@ fn publication_crosses_acquisition_waves_and_flushes_the_remainder() {
     daemon.signal("-TERM");
     daemon.stop(&f);
 }
+
+#[test]
+fn wrong_document_emits_a_bounded_warning_and_retries() {
+    let server = Upstream::new();
+    let f = Fixture::new(
+        &server
+            .source("remote")
+            .replace("ipv: ipv4", "ipv: ipv4, processor: [{xml_tag: {tag: ip}}]"),
+    );
+    let mut daemon = f.start();
+    reply(
+        server.request(),
+        "200 OK",
+        "<!doctype html><html>private_fixture_marker</html>",
+    );
+    let status = daemon.observe(&f, |s| s["feeds"]["remote"]["status"] == "failed");
+    let row = &status["feeds"]["remote"];
+    assert_eq!(row["failures"], 1);
+    assert!(row["next_due"].as_u64().unwrap() > row["last_attempt"].as_u64().unwrap());
+    daemon.signal("-TERM");
+    daemon.stop(&f);
+    let events = fs::read_to_string(f.0.join("events")).unwrap();
+    assert!(!events.contains(SENTINEL));
+    assert!(events
+        .lines()
+        .any(|line| serde_json::from_str::<Value>(line)
+            .is_ok_and(|e| e["event"] == "input_rejected" && e["feed"] == "remote")));
+}
+
+#[test]
+fn recovered_rejection_keeps_the_weekly_deadline_across_restarts() {
+    use sha2::{Digest, Sha256};
+    let server = Upstream::new();
+    let f = Fixture::new(
+        &server
+            .source("remote")
+            .replace("ipv: ipv4", "ipv: ipv4, processor: [csv_column]"),
+    );
+    let mut daemon = f.start();
+    reply(server.request(), "503 Unavailable", SENTINEL);
+    daemon.observe(&f, |s| s["feeds"]["remote"]["failures"] == 1);
+    daemon.signal("-TERM");
+    daemon.stop(&f);
+    let schedule = f.0.join("root/state/schedule/feeds/remote.json");
+    let mut record: Value = serde_json::from_slice(&fs::read(&schedule).unwrap()).unwrap();
+    let attempt = record["row"]["last_attempt"].as_u64().unwrap();
+    record["row"]["status"] = "running".into();
+    record["row"]["failure_since"] = 1.into();
+    fs::write(schedule, serde_json::to_vec(&record).unwrap()).unwrap();
+    let inbox = f.0.join("root/spool/inbox/remote");
+    fs::create_dir_all(&inbox).unwrap();
+    let body = b"<!--banner\ncontinued-->\n<!doctype\nhtml>";
+    fs::write(inbox.join("body"), body).unwrap();
+    let hash: String = Sha256::digest(body)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let receipt =
+        serde_json::json!({"hash":hash,"stamp":attempt,"fetched_at":attempt,"last_modified":null});
+    fs::write(
+        inbox.join("receipt.json"),
+        serde_json::to_vec(&receipt).unwrap(),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let mut daemon = f.start();
+        let status = daemon.observe(&f, |s| s["phase"] == "running");
+        let row = &status["feeds"]["remote"];
+        assert_eq!(row["failures"], 2);
+        assert_eq!(row["next_due"], attempt + 604800);
+        assert_eq!(row["status"], "failed");
+        daemon.signal("-TERM");
+        daemon.stop(&f);
+        server.assert_idle();
+    }
+    let events = fs::read_to_string(f.0.join("events")).unwrap();
+    assert_eq!(
+        events
+            .lines()
+            .filter(|s| serde_json::from_str::<Value>(s)
+                .is_ok_and(|e| e["event"] == "input_rejected" && e["feed"] == "remote"))
+            .count(),
+        1
+    );
+}

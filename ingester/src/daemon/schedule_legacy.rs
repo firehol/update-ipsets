@@ -47,7 +47,8 @@ pub(crate) fn seed_failures(
     let cache: Cache = serde_json::from_reader(reader)
         .map_err(|_| io::Error::other("invalid legacy failure cache"))?;
     let mut count = 0;
-    for mut job in load(root, catalog, super::super::now()?)? {
+    let now = super::super::now()?;
+    for mut job in load(root, catalog, now)? {
         let mut changed = false;
         if job.children.is_empty() {
             if let Some(item) = cache.entries.get(job.name.as_str()) {
@@ -64,6 +65,7 @@ pub(crate) fn seed_failures(
         }
         if changed {
             job.record.selected = job.selected(root)?;
+            job.archive_deadline(root, catalog, now)?;
             files::json(&job.path, &job.record)?;
         }
     }
@@ -124,18 +126,43 @@ mod tests {
             .into_iter()
             .find(|j| j.name.as_str() == "sblam")
             .unwrap();
-        assert!(job.due().unwrap() <= time);
+        assert_eq!(job.due(), Some(100 + 604800));
         assert_eq!(job.record.row.failures, 66);
         job.begin(&root, time).unwrap();
-        job.finish(&root, &[(job.name, ResultKind::Failed)], time)
+        job.finish(&root, &catalog, &[(job.name, ResultKind::Failed)], time)
             .unwrap();
         assert_eq!(job.record.row.failures, 67);
-        assert_eq!(job.record.row.failure_since, Some(50));
-        job.finish(&root, &[(job.name, ResultKind::Deferred(200))], time)
+        for week in 1..=3 {
+            let due = time + week * 604800;
+            job = load(&root, &catalog, due - 1)
+                .unwrap()
+                .into_iter()
+                .find(|j| j.name == job.name)
+                .unwrap();
+            assert_eq!(job.due(), Some(due));
+            job.begin(&root, due).unwrap();
+            job.finish(
+                &root,
+                &catalog,
+                &[(job.name, ResultKind::Unavailable)],
+                due + 1,
+            )
             .unwrap();
+        }
+        let time = time + 4 * 604800;
+        job.begin(&root, time).unwrap();
         assert_eq!(job.record.row.failure_since, Some(50));
-        job.finish(&root, &[(job.name, ResultKind::Unchanged)], time)
+        job.finish(
+            &root,
+            &catalog,
+            &[(job.name, ResultKind::Deferred(200))],
+            time,
+        )
+        .unwrap();
+        assert_eq!(job.record.row.failure_since, Some(50));
+        job.finish(&root, &catalog, &[(job.name, ResultKind::Unchanged)], time)
             .unwrap();
+        assert_eq!(job.due(), deadline(time, job.frequency, 0));
         let restored = load(&root, &catalog, time).unwrap();
         assert!(!crate::daemon::active_failures(&restored, time).contains_key("sblam"));
         assert_eq!(

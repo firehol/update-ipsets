@@ -451,22 +451,36 @@ fn production_streaming_parity() {
 #[test]
 #[ignore = "requires completed private catalog pass in INGESTER_PARITY_ROOT and Go oracle"]
 fn downloaded_extraction_parity() {
-    compare_cached(false);
+    compare_cached(false, None);
 }
 #[test]
 #[ignore = "requires copied private current sets and production Go oracle"]
 fn downloaded_final_set_parity() {
-    compare_cached(true);
+    compare_cached(true, None);
 }
-fn compare_cached(final_sets: bool) {
+#[test]
+#[ignore = "requires a finished live round, matching private root and Go oracle"]
+fn live_final_set_parity() {
+    let dir =
+        std::path::PathBuf::from(std::env::var_os("INGESTER_LIVE").expect("private directory"));
+    let status: serde_json::Value =
+        serde_json::from_reader(std::fs::File::open(dir.join("initial.json")).unwrap()).unwrap();
+    assert_eq!(status["phase"], "stopped");
+    compare_cached(true, Some((dir, status)));
+}
+fn compare_cached(final_sets: bool, live: Option<(std::path::PathBuf, serde_json::Value)>) {
     use sha2::{Digest, Sha256};
     use std::{fs::File, path::PathBuf};
     use update_ipsets_ingester::{catalog, layout::Root};
-    let path = PathBuf::from(std::env::var_os("INGESTER_PARITY_ROOT").expect("private root"));
+    let (path, config) = match &live {
+        Some((dir, _)) => (dir.join("rust"), dir.join("config")),
+        None => (
+            PathBuf::from(std::env::var_os("INGESTER_PARITY_ROOT").expect("private root")),
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../configs/firehol"),
+        ),
+    };
     let root = Root::open(&path).expect("catalog pass must have released its root lock");
-    let catalog =
-        catalog::load(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../configs/firehol"))
-            .unwrap();
+    let catalog = catalog::load(&config).unwrap();
     let mut child = Command::new(std::env::var_os("INGESTER_PROCESSOR_ORACLE").expect("Go oracle"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -483,6 +497,22 @@ fn compare_cached(final_sets: bool) {
             .join("spool/cache")
             .join(feed.as_str())
             .join("body");
+        if let Some((_, status)) = &live {
+            let row = &status["feeds"][feed.as_str()];
+            if !matches!(row["status"].as_str(), Some("applied" | "unchanged")) {
+                continue;
+            }
+            let stored = update_ipsets_ingester::store::state(&root, feed)
+                .unwrap()
+                .unwrap();
+            let (_, digest) = stream_digest(File::open(&body).unwrap()).unwrap();
+            assert_eq!(
+                stored.receipt.hash,
+                digest,
+                "wrong cached body for {}",
+                feed.as_str()
+            );
+        }
         if !body.try_exists().unwrap() {
             missing += 1;
             println!("{}: no cached body; not compared", feed.as_str());
@@ -524,20 +554,7 @@ fn compare_cached(final_sets: bool) {
                 let digest: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
                 return Ok((length, digest));
             }
-            let mut reader = pipeline.reader(BufReader::new(File::open(&body)?));
-            let mut hash = Sha256::new();
-            let mut length = 0u64;
-            let mut buffer = [0u8; 65536];
-            loop {
-                let n = reader.read(&mut buffer)?;
-                if n == 0 {
-                    break;
-                }
-                hash.update(&buffer[..n]);
-                length += n as u64;
-            }
-            let digest: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
-            Ok((length, digest))
+            stream_digest(pipeline.reader(BufReader::new(File::open(&body)?)))
         });
         let matches = match actual {
             Ok((length, digest)) => {
@@ -565,4 +582,21 @@ fn compare_cached(final_sets: bool) {
     );
     assert!(checked > 0, "no real bodies compared");
     assert!(failures.is_empty(), "comparison mismatches: {failures:?}");
+}
+
+fn stream_digest(mut reader: impl Read) -> std::io::Result<(u64, String)> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    let mut length = 0u64;
+    let mut buffer = [0u8; 65536];
+    loop {
+        let n = reader.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buffer[..n]);
+        length += n as u64;
+    }
+    let digest: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    Ok((length, digest))
 }

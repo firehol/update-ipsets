@@ -1,9 +1,10 @@
 //! Go CSV quote and CR rules, with bounded record storage.
-use super::{lines::trim, MATERIALIZE_LIMIT};
+use super::{lines::trim, Header, MATERIALIZE_LIMIT};
 use std::io::{self, BufRead, BufReader, Cursor, Read};
 pub(super) struct Csv<R: Read> {
     input: BufReader<R>,
     index: usize,
+    header: Header,
     output: Cursor<Vec<u8>>,
 }
 impl<R: Read> Csv<R> {
@@ -11,6 +12,7 @@ impl<R: Read> Csv<R> {
         Self {
             input: BufReader::new(input),
             index,
+            header: Header::default(),
             output: Cursor::new(Vec::new()),
         }
     }
@@ -38,14 +40,24 @@ pub(super) fn record(
     reader: &mut impl BufRead,
     lazy: bool,
     comments: bool,
+    header: &mut Header,
 ) -> io::Result<Option<Vec<Vec<u8>>>> {
-    record_bounded(reader, lazy, comments, MATERIALIZE_LIMIT)
+    parse(reader, lazy, comments, MATERIALIZE_LIMIT, header)
 }
 pub(crate) fn record_bounded(
     reader: &mut impl BufRead,
     lazy: bool,
     comments: bool,
     limit: usize,
+) -> io::Result<Option<Vec<Vec<u8>>>> {
+    parse(reader, lazy, comments, limit, &mut Header::Done)
+}
+fn parse(
+    reader: &mut impl BufRead,
+    lazy: bool,
+    comments: bool,
+    limit: usize,
+    header: &mut Header,
 ) -> io::Result<Option<Vec<Vec<u8>>>> {
     let mut line = loop {
         let line = physical(reader, limit)?;
@@ -55,6 +67,7 @@ pub(crate) fn record_bounded(
         if line == b"\n" || (comments && line.starts_with(b"#")) {
             continue;
         }
+        header.check(&line)?;
         break line;
     };
     let mut consumed = line.len();
@@ -134,7 +147,7 @@ impl<R: Read> Read for Csv<R> {
             if n != 0 {
                 return Ok(n);
             }
-            let Some(row) = record(&mut self.input, true, true)? else {
+            let Some(row) = record(&mut self.input, true, true, &mut self.header)? else {
                 return Ok(0);
             };
             let value = row.get(self.index).map(|v| trim(v)).unwrap_or_default();
@@ -151,23 +164,32 @@ mod tests {
     use super::*;
     #[test]
     fn go_lazy_quote_and_cr_contract() {
+        let mut header = Header::default();
         let mut input = b"#banner\n\n\"a\"b\",x\r\n\"a\r\nb\",c\n1\r2,x\n\"unterminated".as_slice();
         assert_eq!(
-            record(&mut input, true, true).unwrap().unwrap(),
+            record(&mut input, true, true, &mut header)
+                .unwrap()
+                .unwrap(),
             vec![b"a\"b".to_vec(), b"x".to_vec()]
         );
         assert_eq!(
-            record(&mut input, true, true).unwrap().unwrap(),
+            record(&mut input, true, true, &mut header)
+                .unwrap()
+                .unwrap(),
             vec![b"a\nb".to_vec(), b"c".to_vec()]
         );
         assert_eq!(
-            record(&mut input, true, true).unwrap().unwrap(),
+            record(&mut input, true, true, &mut header)
+                .unwrap()
+                .unwrap(),
             vec![b"1\r2".to_vec(), b"x".to_vec()]
         );
         assert_eq!(
-            record(&mut input, true, true).unwrap().unwrap(),
+            record(&mut input, true, true, &mut header)
+                .unwrap()
+                .unwrap(),
             vec![b"unterminated".to_vec()]
         );
-        assert!(record(&mut b"\"a\"b\",x\n".as_slice(), false, false).is_err());
+        assert!(record(&mut b"\"a\"b\",x\n".as_slice(), false, false, &mut header).is_err());
     }
 }

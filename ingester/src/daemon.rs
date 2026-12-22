@@ -174,9 +174,7 @@ fn active_failures(jobs: &[Job], time: u64) -> BTreeMap<String, u64> {
         .flat_map(Job::rows)
         .filter_map(|(name, row)| {
             // Without a recorded start only the last change proves elapsed time.
-            row.failure_since
-                .or(row.undated_failure.then_some(time))
-                .map(|v| (name.to_owned(), v))
+            row.active_failure(time).map(|v| (name.to_owned(), v))
         })
         .collect()
 }
@@ -211,13 +209,32 @@ fn compose(
     Ok(report.retry.then_some(time + 1))
 }
 fn serve(root: &mut Root, catalog: &Catalog, reporter: &Reporter) -> io::Result<()> {
-    store::recover(root, catalog, &mut io::sink())?;
-    let mut jobs = schedule::load(root, catalog, now()?)?;
+    let mut rejected = std::collections::BTreeSet::new();
+    let started = now()?;
+    store::recover_reporting(root, catalog, &mut io::sink(), |name| {
+        reporter
+            .monitor
+            .event("input_rejected", Some(name.as_str()), started);
+        rejected.insert(name);
+    })?;
+    let mut jobs = schedule::load_recovered(root, catalog, now()?, &rejected)?;
     let mut retry = compose(root, catalog, &jobs, reporter)?;
     reporter.report("running", &jobs)?;
     reporter.monitor.event("running", None, now()?);
     while !reporter.stop.load(Relaxed) {
         let time = now()?;
+        // A feed can cross the archive threshold while waiting for a retry.
+        let mut changed = false;
+        for job in &mut jobs {
+            if job.archive_transition.is_some_and(|at| at <= time) {
+                job.refresh_archive(root, catalog, time)?;
+                changed = true;
+            }
+        }
+        if changed {
+            retry = Some(time);
+            reporter.report("running", &jobs)?;
+        }
         jobs.sort_by_key(|j| (j.due().unwrap_or(u64::MAX), j.name));
         let due = jobs.partition_point(|j| j.due().is_some_and(|t| t <= time));
         if due == 0 {
@@ -246,3 +263,6 @@ fn serve(root: &mut Root, catalog: &Catalog, reporter: &Reporter) -> io::Result<
     }
     reporter.report("stopping", &jobs)
 }
+
+#[cfg(test)]
+mod live;

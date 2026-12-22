@@ -28,7 +28,7 @@ fn settle(
                     store::windows_serial(root, name, &mut io::sink())?;
                     Ok(Kind::Applied)
                 }
-                Err(e) if store::is_rejected(&e) => Ok(Kind::Failed),
+                Err(e) if store::is_rejected(&e) => Ok(Kind::Rejected),
                 Err(e) => Err(e),
             }
         }
@@ -84,12 +84,13 @@ fn mapping(root: &mut Root, name: FeedName, source: &Source) -> io::Result<Kind>
 }
 fn complete(
     root: &Root,
+    catalog: &Catalog,
     job: &mut Job,
     results: &[(FeedName, Kind)],
     monitor: &Monitor,
 ) -> io::Result<()> {
     let time = now()?;
-    job.finish(root, results, time)?;
+    job.finish(root, catalog, results, time)?;
     for &(name, kind) in results {
         monitor.event(kind.label(), Some(name.as_str()), time);
     }
@@ -120,11 +121,11 @@ pub(super) fn run(
     let first = &mut batch[0];
     if !first.children.is_empty() {
         let results = artifact(root, catalog, first)?;
-        return complete(root, first, &results, monitor);
+        return complete(root, catalog, first, &results, monitor);
     }
     if first.provider {
         let result = mapping(root, first.name, &catalog.sources[&first.name])?;
-        return complete(root, first, &[(first.name, result)], monitor);
+        return complete(root, catalog, first, &[(first.name, result)], monitor);
     }
     let shared = &*root;
     let mut pending = store::Batch::default();
@@ -163,17 +164,28 @@ pub(super) fn run(
                     .map_err(|_| io::Error::other("acquisition worker failed"))?;
                 let name = batch[index].name;
                 let source = &catalog.sources[&name];
+                #[cfg(test)]
+                if let Some(Err(e)) = &download {
+                    eprintln!("acquisition {} {}", name.as_str(), e);
+                }
                 let result = match download {
                     Some(Ok(Outcome::Accepted { .. })) => {
                         match pending.stage(shared, name, source) {
                             Ok(()) => {
                                 indices.push(index);
                                 if pending.len() >= catalog.health.commit_batch_size {
-                                    flush(shared, batch, &mut pending, &mut indices, monitor)?;
+                                    flush(
+                                        shared,
+                                        catalog,
+                                        batch,
+                                        &mut pending,
+                                        &mut indices,
+                                        monitor,
+                                    )?;
                                 }
                                 None
                             }
-                            Err(e) if store::is_rejected(&e) => Some(Kind::Failed),
+                            Err(e) if store::is_rejected(&e) => Some(Kind::Rejected),
                             Err(e) => return Err(e),
                         }
                     }
@@ -181,7 +193,13 @@ pub(super) fn run(
                     None => Some(Kind::Failed),
                 };
                 if let Some(result) = result {
-                    complete(shared, &mut batch[index], &[(name, result)], monitor)?;
+                    complete(
+                        shared,
+                        catalog,
+                        &mut batch[index],
+                        &[(name, result)],
+                        monitor,
+                    )?;
                 }
                 if remaining > start {
                     reporter.report("running", &batch[..end])?;
@@ -191,11 +209,12 @@ pub(super) fn run(
         })?;
         reporter.report("running", &batch[..end])?;
     }
-    flush(shared, batch, &mut pending, &mut indices, monitor)
+    flush(shared, catalog, batch, &mut pending, &mut indices, monitor)
 }
 
 fn flush(
     root: &Root,
+    catalog: &Catalog,
     jobs: &mut [Job],
     pending: &mut store::Batch,
     indices: &mut Vec<usize>,
@@ -209,7 +228,7 @@ fn flush(
         let job = &mut jobs[index];
         let name = job.name;
         store::windows_serial(root, name, &mut io::sink())?;
-        complete(root, job, &[(name, Kind::Applied)], monitor)?;
+        complete(root, catalog, job, &[(name, Kind::Applied)], monitor)?;
     }
     Ok(())
 }

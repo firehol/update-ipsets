@@ -452,3 +452,31 @@ Include hidden `data/.cache.json` in migration fixtures. Confirm active counts,
 failure dates and initial merge eligibility before retries. Test unchanged
 success, restart, clock deferral, missing dates and artifact children. Never
 rebuild a test executable while its crash tests are relaunching it.
+
+### Bounded live downloads
+
+Require approval for real upstream traffic. Follow the ingester README on a
+disposable import clone. Keep the Go comparison between the initial and
+follow-up rounds. Separate HTTP 304, same-content HTTP 200, failed transfers,
+missing environment and rejected processing. Check retry deadlines, state
+after reopening and original history on failed feeds. Keep logs private.
+
+Use saved responses offline for format changes. Cover HTML returned for
+XML/RSS and CSV, an intentional HTML extractor, a valid empty document,
+preserved membership and history, and the bounded `input_rejected` event.
+Exercise weekly archive retries with synthetic times, including restart,
+threshold crossings during backoff, mixed artifact children and recovery.
+
+For bounded provider validation, use the repository catalog with typed
+family inputs. Run one `ingest-once` per provider on a private root only
+with upstream access approved. Verify component hashes and compare the
+selected generations after reopening. Treat an empty country label as a
+real membership. Only a nameless ASN zero represents a gap in the Go
+comparison. Check missing credentials on a separate copy with a selected
+generation and compare its files before and after recovery. Distinguish
+saved archive coverage from live transfer success.
+
+When changing rejection handling, test an interrupted running schedule with
+a pending invalid input. Verify the warning, failure count and original
+weekly anchor after recovery and a second restart. Include CSV with a
+multiline comment followed by a split HTML doctype.

@@ -22,6 +22,62 @@ impl std::error::Error for InputFailure {}
 pub(crate) fn invalid_body(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, InputFailure(message))
 }
+// CSV supplies one physical line at a time. Never retain the header bytes.
+#[derive(Default)]
+enum Header {
+    #[default]
+    Start,
+    Until(&'static [u8]),
+    Doctype,
+    Done,
+}
+impl Header {
+    fn check(&mut self, input: &[u8]) -> io::Result<()> {
+        if matches!(self, Self::Done) {
+            return Ok(());
+        }
+        let mut body = input.strip_prefix(b"\xef\xbb\xbf").unwrap_or(input);
+        loop {
+            body = body.trim_ascii_start();
+            if body.is_empty() {
+                return Ok(());
+            }
+            if let Self::Until(end) = *self {
+                let Some(pos) = body.windows(end.len()).position(|w| w == end) else {
+                    return Ok(());
+                };
+                body = &body[pos + end.len()..];
+                *self = Self::Start;
+                continue;
+            }
+            let token = body
+                .split(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/'))
+                .next()
+                .unwrap_or_default();
+            if matches!(self, Self::Doctype) {
+                if token.eq_ignore_ascii_case(b"html") {
+                    return Err(invalid_body("unexpected HTML document in structured feed"));
+                }
+            } else if body.starts_with(b"<?xml") {
+                *self = Self::Until(b"?>");
+                body = &body[5..];
+                continue;
+            } else if body.starts_with(b"<!--") {
+                *self = Self::Until(b"-->");
+                body = &body[4..];
+                continue;
+            } else if token.eq_ignore_ascii_case(b"<!doctype") {
+                *self = Self::Doctype;
+                body = &body[token.len()..];
+                continue;
+            } else if token.eq_ignore_ascii_case(b"<html") {
+                return Err(invalid_body("unexpected HTML document in structured feed"));
+            }
+            *self = Self::Done;
+            return Ok(());
+        }
+    }
+}
 pub(crate) fn input_failure(error: &io::Error) -> Option<&'static str> {
     error.get_ref()?.downcast_ref::<InputFailure>().map(|e| e.0)
 }

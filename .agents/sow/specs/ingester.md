@@ -323,8 +323,16 @@ halt further dispatch. SIGINT and SIGTERM drain admitted work.
   otherwise the nearest whole minute to one percent capped at ten minutes.
   Zero means materialize once. Retry at ceil(period / 16) minutes, doubled
   after each failure up to the period or 43,200 minutes, with a one-minute
-  floor. M5 evaluates health for composition independently of retry scheduling. Clock deferral
-  preserves failure count and uses the previous stamp plus one second.
+  floor. Clock deferral preserves failure count and uses the previous stamp
+  plus one second, including when a sibling fails.
+- Decision 63A uses the same archive threshold for merges and scheduling.
+  At that threshold reevaluate merge eligibility and the retry deadline,
+  even during a longer backoff. Schedule archived failures every 604800
+  seconds from the last attempt indefinitely. Overdue jobs run immediately.
+  Restart preserves this anchor. If health settings change, restore the
+  ordinary deadline when the job leaves archive status. A successful check,
+  including unchanged content, clears failures. Shared transfers use weekly
+  retries only when all children are archived with dated attempts.
 - The applied receipt and request digest gate validator and body-hash reuse.
   Keep both the previous and candidate bindings through rejection. Never
   forward conditional headers to redirect targets. Persist the interpretation
@@ -490,6 +498,31 @@ status says updated. Also honor Go's four unavailable status values.
 Use the checked date if no positive start exists. With neither date, retain
 an active failure and rely on last-change age until a dated retry. A missing
 cache warrants a warning. A malformed or changed cache prevents completion.
-Keep checks due immediately. Do not copy URLs, last error details or the
+Keep checks due immediately except for archived jobs with a weekly
+deadline still in the future. Do not copy URLs, last error details or the
 entire cache into the destination. Success clears the streak, including an
 unchanged response. A matching local body alone cannot establish success.
+
+### M7 live validation
+
+A test-only scheduled round takes the due non-provider jobs once, using
+ordinary daemon dispatch, recovery and persisted deadlines. Reopening must
+restore the selected jobs. The follow-up is restricted to already due jobs.
+Use matching downloaded bytes for Go comparisons, verified against Rust
+receipts. Failed or unavailable sources do not count as successful comparisons.
+
+
+### Unexpected HTML responses (decision 64A)
+
+Reject a recognizable HTML doctype or HTML root at the start of XML/RSS
+documents and CSV input, including CSV extracted from ZIP. Track declarations, leading comments
+and a split doctype across physical CSV lines with constant state. Keep the prior
+selection, raw cache and history through normal input rejection. Retain the
+reason and body in quarantine. Emit an `input_rejected` daemon event with
+the feed name and schedule a failed attempt. Emit the same event when
+startup recovery finishes a rejection. A running ordinary job with matching
+configuration and unchanged selection retains its recorded attempt for the
+weekly deadline. Jobs with no proven result remain eligible for replay.
+Generic extractors and
+processors designed for HTML still accept web pages. Neither a large
+decrease nor a valid empty result establishes a format mismatch.

@@ -1375,3 +1375,23 @@ fn completed_files_remain_inaccessible_until_import_handoff() {
     assert!(!out.join("import.complete").exists());
     assert!(Root::open(&out).is_err());
 }
+
+#[test]
+fn html_preserves_previous_xml_feed_but_empty_xml_replaces_it() {
+    let f = Fixture::new();
+    let mut root = Root::open(&f.0).unwrap();
+    run(&mut root, 200000, "1.0.0.1\n");
+    let before = snapshot(&root);
+    let mut source = config();
+    source.processor = vec![ProcessorStep {
+        name: "xml_tag".into(),
+        args: BTreeMap::new(),
+    }];
+    enqueue(&root, 203600, "<!DOCTYPE html><html>unavailable</html>");
+    let error = apply(&mut root, feed(), &source, &mut io::sink()).unwrap_err();
+    assert!(is_rejected(&error));
+    assert_eq!(snapshot(&root), before);
+    enqueue(&root, 207200, "<feed/>");
+    let state = apply(&mut root, feed(), &source, &mut io::sink()).unwrap();
+    assert_eq!((state.addresses, state.removed), (0, 1));
+}

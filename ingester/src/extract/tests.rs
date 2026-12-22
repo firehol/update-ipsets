@@ -362,3 +362,41 @@ fn px1_reads_large_members_by_record_and_rejects_late_errors() {
     let error = run(name, &[], &archive(1, b"\"unclosed")).unwrap_err();
     assert!(input_failure(&error).is_some());
 }
+
+#[test]
+fn structured_input_rejects_html_only_at_document_start() {
+    for name in [
+        "xml_tag",
+        "csv_column",
+        "parse_uscert_csv",
+        "parse_cvs_clean_mx_phishing",
+    ] {
+        for body in [
+            b"\xef\xbb\xbf \n<!DoCtYpE  HTML>\n".as_slice(),
+            b"<!-- this comment\ncontinues -->\n<!DOCTYPE\nhtml>",
+            b"<?xml version='1.0'\n?>\n<!--banner-->\n<html>",
+            b"  <Html lang='en'>",
+        ] {
+            let error = run(name, &[], body).unwrap_err();
+            assert_eq!(
+                input_failure(&error),
+                Some("unexpected HTML document in structured feed"),
+                "{name}: {error}"
+            );
+        }
+    }
+    assert!(run("xml_tag", &[], b"<?xml version='1.0'?><!--header--><html>").is_err());
+    for input in [
+        b"<feed/>".as_slice(),
+        b"<htmlish/>",
+        b"<rss><html/></rss>",
+        b"",
+    ] {
+        assert!(run("xml_tag", &[], input).unwrap().is_empty());
+    }
+    assert_eq!(
+        run("extract_ipv4", &[], b"<html>1.2.3.4</html>").unwrap(),
+        b"1.2.3.4\n"
+    );
+    assert!(run("csv_column", &[], b"header,value\n<html>,value\n").is_ok());
+}

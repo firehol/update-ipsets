@@ -2,6 +2,7 @@
 #[path = "recover.rs"]
 mod recovery;
 pub use recovery::recover;
+pub(crate) use recovery::recover_reporting;
 pub(crate) mod artifact;
 mod batch;
 pub(crate) mod files;

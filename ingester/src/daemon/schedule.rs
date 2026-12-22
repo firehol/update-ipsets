@@ -1,4 +1,6 @@
 //! Durable attempts are separate from membership stamps and HTTP validators.
+#[path = "archive.rs"]
+mod archive;
 #[path = "schedule_legacy.rs"]
 mod legacy;
 use crate::{
@@ -13,7 +15,11 @@ use iprange_livedb::FeedName;
 pub(crate) use legacy::seed_failures;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, io, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    path::PathBuf,
+};
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -46,6 +52,8 @@ struct Record {
     name: String,
     identity: String,
     selected: Vec<Option<u32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ordinary_due: Option<u64>,
     row: Row,
     children: BTreeMap<String, Row>,
 }
@@ -56,6 +64,7 @@ pub(super) struct Job {
     frequency: u64,
     path: PathBuf,
     record: Record,
+    pub archive_transition: Option<u64>,
 }
 fn deadline(base: u64, frequency: u64, failures: u32) -> Option<u64> {
     let minutes = if failures > 0 {
@@ -81,6 +90,7 @@ pub(super) enum ResultKind {
     Applied,
     Unchanged,
     Failed,
+    Rejected,
     Unavailable,
     Deferred(u32),
 }
@@ -90,6 +100,7 @@ impl ResultKind {
             Self::Applied => "applied",
             Self::Unchanged => "unchanged",
             Self::Failed => "failed",
+            Self::Rejected => "input_rejected",
             Self::Unavailable => "unavailable",
             Self::Deferred(_) => "clock_deferred",
         }
@@ -114,11 +125,11 @@ impl Row {
                     Status::Unchanged
                 }
             }
-            Failed | Unavailable => {
+            Failed | Rejected | Unavailable => {
                 self.failure_since.get_or_insert(time);
                 self.undated_failure = false;
                 self.failures = self.failures.saturating_add(1);
-                if matches!(outcome, Failed) {
+                if matches!(outcome, Failed | Rejected) {
                     Status::Failed
                 } else {
                     Status::Unavailable
@@ -175,6 +186,7 @@ impl Job {
     }
     pub fn begin(&mut self, root: &Root, time: u64) -> io::Result<()> {
         self.record.selected = self.selected(root)?;
+        self.record.ordinary_due = None;
         self.record.row.begin(time);
         for row in self.record.children.values_mut() {
             row.begin(time);
@@ -184,6 +196,7 @@ impl Job {
     pub fn finish(
         &mut self,
         root: &Root,
+        catalog: &Catalog,
         results: &[(FeedName, ResultKind)],
         time: u64,
     ) -> io::Result<()> {
@@ -194,22 +207,30 @@ impl Job {
                 row.finish(result, self.frequency, time);
             }
             overall = match (overall, result) {
-                (Failed, _) | (_, Failed) => Failed,
-                (Unavailable, _) | (_, Unavailable) => Unavailable,
                 (Deferred(a), Deferred(b)) => Deferred(a.max(b)),
                 (Deferred(s), _) | (_, Deferred(s)) => Deferred(s),
+                (Failed, _) | (_, Failed | Rejected) => Failed,
+                (Unavailable, _) | (_, Unavailable) => Unavailable,
                 (Applied, _) | (_, Applied) => Applied,
                 _ => Unchanged,
             };
         }
         self.record.selected = self.selected(root)?;
+        self.record.ordinary_due = None;
         self.record.row.finish(overall, self.frequency, time);
+        self.archive_deadline(root, catalog, time)?;
         for row in self.record.children.values_mut() {
             row.next_due = self.record.row.next_due;
         }
         files::json(&self.path, &self.record)
     }
-    fn restore(&mut self, root: &Root, catalog: &Catalog, now: u64) -> io::Result<()> {
+    fn restore(
+        &mut self,
+        root: &Root,
+        catalog: &Catalog,
+        now: u64,
+        rejected: bool,
+    ) -> io::Result<()> {
         if !self.path.try_exists()? {
             return Ok(());
         }
@@ -230,13 +251,20 @@ impl Job {
         }
         self.record = old;
         if self.record.row.status == Status::Running {
+            if rejected
+                && self.children.is_empty()
+                && !self.provider
+                && current == self.record.selected
+            {
+                return self.finish(root, catalog, &[(self.name, ResultKind::Rejected)], now);
+            }
             // Recovery may have committed the inbox before this attempt was settled.
             if self.children.is_empty()
                 && current > self.record.selected
                 && self.matches_source(root, catalog)?
             {
                 let time = self.record.row.last_attempt.unwrap_or(now).min(now);
-                self.finish(root, &[(self.name, ResultKind::Applied)], time)?;
+                self.finish(root, catalog, &[(self.name, ResultKind::Applied)], time)?;
             } else {
                 self.record.row.next_due = Some(now);
                 self.record.row.status = Status::Pending;
@@ -250,6 +278,14 @@ impl Job {
     }
 }
 pub(super) fn load(root: &Root, catalog: &Catalog, now: u64) -> io::Result<Vec<Job>> {
+    load_recovered(root, catalog, now, &BTreeSet::new())
+}
+pub(super) fn load_recovered(
+    root: &Root,
+    catalog: &Catalog,
+    now: u64,
+    rejected: &BTreeSet<FeedName>,
+) -> io::Result<Vec<Job>> {
     let base = files::dir(&files::dir(root.path(), "state")?, "schedule")?;
     let feeds = files::dir(&base, "feeds")?;
     let artifacts = files::dir(&base, "artifacts")?;
@@ -303,6 +339,7 @@ pub(super) fn load(root: &Root, catalog: &Catalog, now: u64) -> io::Result<Vec<J
             name: name.as_str().into(),
             identity,
             selected: Vec::new(),
+            ordinary_due: None,
             children: children
                 .iter()
                 .map(|f| (f.as_str().to_owned(), row.clone()))
@@ -316,8 +353,10 @@ pub(super) fn load(root: &Root, catalog: &Catalog, now: u64) -> io::Result<Vec<J
             frequency,
             path: dir.join(format!("{}.json", name.as_str())),
             record,
+            archive_transition: None,
         };
-        job.restore(root, catalog, now)?;
+        job.restore(root, catalog, now, rejected.contains(&name))?;
+        job.refresh_archive(root, catalog, now)?;
         jobs.push(job);
     }
     Ok(jobs)
@@ -362,7 +401,7 @@ mod tests {
 
     #[test]
     fn shipped_catalog_has_one_deadline_per_parent_and_covers_all_sources() {
-        let catalog = crate::catalog::load(std::path::Path::new("../configs/firehol")).unwrap();
+        let mut catalog = crate::catalog::load(std::path::Path::new("../configs/firehol")).unwrap();
         let dir = std::env::temp_dir().join(format!("schedule-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let root = Root::open(&dir).unwrap();
@@ -383,7 +422,7 @@ mod tests {
             .iter()
             .map(|&name| (name, ResultKind::Unavailable))
             .collect();
-        parent.finish(&root, &failed, 123).unwrap();
+        parent.finish(&root, &catalog, &failed, 123).unwrap();
         for clock in [362, 363, 364] {
             let restored = load(&root, &catalog, clock).unwrap();
             let job = restored
@@ -395,6 +434,41 @@ mod tests {
                 .rows()
                 .all(|(_, r)| r.failures == 1 && r.next_due == job.due()));
         }
+        let at = parent.archive_transition.unwrap();
+        assert!(!parent.refresh_archive(&root, &catalog, at - 1).unwrap());
+        assert_eq!(parent.due(), Some(363));
+        let time = 365 * 86400;
+        assert!(parent.refresh_archive(&root, &catalog, time).unwrap());
+        assert_eq!(parent.due(), Some(123 + 604800));
+        assert_eq!(parent.archive_transition, None);
+        let archival = catalog.health.archival;
+        catalog.health.archival = 2 * 365 * 1440;
+        let restored = load(&root, &catalog, time).unwrap();
+        assert_eq!(
+            restored
+                .iter()
+                .find(|job| job.name == parent.name)
+                .unwrap()
+                .due(),
+            Some(363)
+        );
+        catalog.health.archival = archival;
+        parent.begin(&root, time).unwrap();
+        parent.finish(&root, &catalog, &failed, time).unwrap();
+        assert_eq!(parent.due(), Some(time + 604800));
+        let mut mixed = failed;
+        mixed[0].1 = ResultKind::Unchanged;
+        parent.begin(&root, time + 604800).unwrap();
+        parent
+            .finish(&root, &catalog, &mixed, time + 604800)
+            .unwrap();
+        assert_eq!(parent.due(), deadline(time + 604800, parent.frequency, 3));
+        mixed[0].1 = ResultKind::Deferred(time as u32 + 604810);
+        parent.begin(&root, time + 604805).unwrap();
+        parent
+            .finish(&root, &catalog, &mixed, time + 604805)
+            .unwrap();
+        assert_eq!(parent.due(), Some(time + 604811));
         drop(root);
         std::fs::remove_dir_all(dir).unwrap();
     }

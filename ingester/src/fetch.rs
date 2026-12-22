@@ -353,6 +353,13 @@ impl Fetcher {
             self.agent.run(request).map_err(|_| Error::Transport)?
         };
         let status = response.status().as_u16();
+        #[cfg(test)]
+        eprintln!(
+            "http {} {} conditional={}",
+            feed.as_str(),
+            status,
+            validator.is_some()
+        );
         if status == 304 {
             return if validator.is_some() {
                 Ok(Outcome::Unchanged)

@@ -7,6 +7,14 @@ pub fn recover(
     catalog: &crate::catalog::Catalog,
     diagnostics: &mut impl Write,
 ) -> io::Result<()> {
+    recover_reporting(root, catalog, diagnostics, |_| {})
+}
+pub(crate) fn recover_reporting(
+    root: &mut Root,
+    catalog: &crate::catalog::Catalog,
+    diagnostics: &mut impl Write,
+    mut rejected: impl FnMut(FeedName),
+) -> io::Result<()> {
     validate_namespace(catalog)?;
     crate::acquire::recover_artifacts(root)?;
     crate::provider::recover(root)?;
@@ -21,6 +29,7 @@ pub fn recover(
             let paths = Paths::new(root, feed)?;
             if apply.join("rejected.json").try_exists()? {
                 rejection::finish(&paths)?;
+                rejected(feed);
                 crate::log::line(
                     diagnostics,
                     format_args!("{}: rejected input retained", feed.as_str()),
@@ -33,6 +42,7 @@ pub fn recover(
                     apply_intent(root, &paths, &intent, diagnostics),
                     feed,
                     diagnostics,
+                    &mut rejected,
                 )?;
             } else {
                 let entries = fs::read_dir(&apply)?.collect::<io::Result<Vec<_>>>()?;
@@ -56,7 +66,12 @@ pub fn recover(
             .sources
             .get(&feed)
             .ok_or_else(|| io::Error::other("pending feed is absent from catalog"))?;
-        report_replay(apply(root, feed, source, diagnostics), feed, diagnostics)?;
+        report_replay(
+            apply(root, feed, source, diagnostics),
+            feed,
+            diagnostics,
+            &mut rejected,
+        )?;
     }
     if feeds.try_exists()? {
         for feed in names(&feeds)? {
@@ -79,10 +94,12 @@ fn report_replay(
     result: io::Result<FeedState>,
     feed: FeedName,
     diagnostics: &mut impl Write,
+    rejected: &mut impl FnMut(FeedName),
 ) -> io::Result<()> {
     match result {
         Ok(_) => Ok(()),
         Err(error) if is_rejected(&error) => {
+            rejected(feed);
             crate::log::line(diagnostics, format_args!("{}: {error}", feed.as_str()));
             Ok(())
         }

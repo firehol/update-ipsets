@@ -124,6 +124,13 @@ bodies do not create additional copies; changed bodies or processor arguments ca
 be attempted again. Recovery completes interrupted quarantine operations and
 continues with other feeds. A rejected source still reports failure.
 
+The daemon emits an `input_rejected` event with the feed name, including
+when startup recovery finishes a rejection. Check the
+saved reason in the quarantine directory. In particular, a recognizable HTML
+page in place of XML, RSS or CSV cannot replace the last usable feed. A valid
+empty document can still remove all members. Generic text and HTML extractors
+can intentionally read web pages.
+
 Quarantine does not automatically prune unique rejected evidence. Allow disk space
 for it and retain the whole root for recovery. Raw-file I/O errors, checksum
 mismatches, incomplete SDK cleanup and failures after publication remain fail-stop.
@@ -216,6 +223,10 @@ before obtaining the lock cannot update the previous owner's status.
   start at one sixteenth of the period rounded up to whole minutes, then
   double up to the configured period or 30 days. A failed static job retries
   after one minute. Clock deferral waits for a strictly newer second.
+- Archived failures retry every seven days from the last attempt, indefinitely.
+  Restarting preserves that deadline. Success, including an unchanged response,
+  restores the usual schedule. Shared downloads switch to weekly retries only
+  when every child is archived.
 - SIGINT and SIGTERM stop admission and drain the current group, including
   its storage work. A running transfer can take its full timeout. An uncertain
   storage operation stops dispatch. Preserve the root and inspect the failed
@@ -244,7 +255,8 @@ Use a frozen private copy with original file modification times, including
 Run with the matching SDK worker. Keep the Go cache private. The importer
 reads only the fields needed to identify active failures and their dates.
 It seeds ordinary schedule records before completing the import. The first
-check remains due immediately. A missing cache produces a warning and
+check is due immediately unless an archived feed was checked less than
+seven days ago. A missing cache produces a warning and
 allows history-only copies to import. A malformed cache or a changed
 digest prevents completion. Retry from a consistent copy in a fresh root.
 
@@ -409,3 +421,27 @@ differing inputs against the saved scheduler health before
 attributing differences to the range calculations. Copies taken while Go
 runs can contain raw files newer than their corresponding processed files.
 Repeat such comparisons with a paired sample and preserve the original result.
+
+### Bounded live download validation
+
+The ignored `daemon::live::scheduled_round` test makes real upstream requests.
+Use it only with explicit approval. Set `INGESTER_LIVE` to an absolute private
+directory with a frozen catalog under `config` and an independent writable
+copy of a completed import under `rust`. Keep the matching worker available.
+Set `INGESTER_ROUND=initial` for one pass over due non-provider jobs. This
+includes ordinary downloads, static entries and configured artifact families.
+The test records the final snapshot in `initial.json`, reopens the database
+and checks that the scheduler restores the recorded attempts and deadlines.
+Keep output private and inspect individual outcomes even if the test passes.
+
+Run the ignored `live_final_set_parity` integration test in
+`tests/processor_parity.rs` with the same directory and the Go reference
+executable in `INGESTER_PROCESSOR_ORACLE` before another round. It checks
+the cached bytes against each successful receipt, then gives those bytes
+to Go and compares normalized ranges with the published Rust set.
+
+Once jobs become due, `INGESTER_ROUND=followup` selects at most twelve
+ordinary jobs including at most one failed retry. It never advances the
+clock. Pass `--ignored --exact --nocapture` with the full test name and
+check that one test ran. HTTP status and acquisition diagnostics appear in
+the private test log. A full HTTP 200 can still be an unchanged result.

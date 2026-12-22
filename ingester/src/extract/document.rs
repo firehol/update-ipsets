@@ -189,6 +189,7 @@ impl Document {
                 }
             }
             Self::Xml(re, kind) => {
+                super::Header::default().check(input)?;
                 let text = regexp::text(input)?;
                 let mut original = regexp::Original::new(input);
                 for found in re.captures_iter(&text) {
@@ -252,6 +253,7 @@ impl Document {
             Self::Zip(name, split) => {
                 let bytes = unzip(input, name)?;
                 if *split {
+                    super::Header::default().check(&bytes)?;
                     let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
                     for line in bytes.split(|b| matches!(b, b',' | b'\r' | b'\n')) {
                         emit(&mut out, line)?;
@@ -293,6 +295,7 @@ impl Document {
                 }
             }
             Self::Uscert | Self::Proxy => {
+                super::Header::default().check(input)?;
                 let input = input.strip_prefix(b"\xef\xbb\xbf").unwrap_or(input);
                 for line in input.split(|b| matches!(b, b'\r' | b'\n')) {
                     if matches!(self, Self::Uscert) {
@@ -323,7 +326,8 @@ impl Document {
     }
 }
 fn csv_rows(kind: &str, reader: &mut impl io::BufRead, out: &mut Vec<u8>) -> io::Result<()> {
-    while let Some(row) = csv::record(reader, false, false)? {
+    let mut header = super::Header::default();
+    while let Some(row) = csv::record(reader, false, false, &mut header)? {
         match kind {
             "cta" => {
                 if let Some(value) = row.get(2) {

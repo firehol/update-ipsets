@@ -220,15 +220,13 @@ impl crate::catalog::Catalog {
         } else {
             age(observation.last_change)
         };
-        let stale = 2 * self.health.thresholds(category).risky_cadence_minutes;
-        let threshold = if observation.updates <= 1 {
-            stale.max(self.health.grace)
-        } else {
-            stale
-        };
+        let threshold = self.health.stale_minutes(category, observation.updates);
         let health = if let Some(start) = observation.failure_since {
-            let elapsed = gap.max(age(start));
-            if elapsed >= threshold.saturating_add(self.health.archival) {
+            if now
+                >= self
+                    .health
+                    .archive_at(threshold, start, observation.last_change)
+            {
                 Health::Archived
             } else {
                 Health::Failing
@@ -243,5 +241,24 @@ impl crate::catalog::Catalog {
             usable: observation.usable,
             health,
         }
+    }
+}
+
+impl crate::catalog::health::Policy {
+    pub(crate) fn stale_minutes(&self, category: &str, updates: u64) -> u64 {
+        let stale = 2 * self.thresholds(category).risky_cadence_minutes;
+        if updates <= 1 {
+            stale.max(self.grace)
+        } else {
+            stale
+        }
+    }
+    pub(crate) fn archive_at(&self, threshold: u64, start: u64, last_change: u64) -> u64 {
+        let since = if last_change == 0 {
+            start
+        } else {
+            start.min(last_change)
+        };
+        since.saturating_add(threshold.saturating_add(self.archival).saturating_mul(60))
     }
 }
