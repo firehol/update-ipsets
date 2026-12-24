@@ -7,6 +7,10 @@ license = "GPL-2.0-or-later"
 publish = false
 
 [dependencies]
+opentelemetry-proto = { version = "=0.33.1", default-features = false, features = ["gen-tonic", "metrics", "logs", "trace"] }
+prost = "=0.14.6"
+tokio = { version = "=1.55.0", features = ["rt", "time"] }
+tonic = { version = "=0.14.11", default-features = false, features = ["channel", "gzip", "tls-aws-lc", "tls-webpki-roots"] }
 iprange-livedb = { path = "../../iprange/v4/rust/iprange-livedb" }
 iprange-text = { path = "../../iprange/v4/rust/iprange-text" }
 serde = { version = "=1.0.230", features = ["derive"] }
@@ -25,3 +29,7 @@ signal-hook = { version = "=0.4.6", default-features = false }
 
 [profile.release]
 lto = "thin"
+
+[dev-dependencies]
+tonic = { version = "=0.14.11", default-features = false, features = ["server", "router", "codegen"] }
+tokio-stream = { version = "=0.1.19", features = ["net"] }

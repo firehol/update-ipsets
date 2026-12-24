@@ -2,9 +2,9 @@
 
 ## Status
 
-Status: open
+Status: in-progress
 
-Sub-state: roadmap recorded. Review the measurement and retention contracts before implementation.
+Sub-state: 74A verified privately and approved for checkpoint and local rollout. Journal, verification cadence and dashboard design remain separate reviews.
 
 ## Requirements
 
@@ -46,7 +46,7 @@ and misleading health indicators.
 
 ## Pre-Implementation Gate
 
-Status: blocked
+Status: ready for 74A telemetry only
 
 Problem / root-cause model: current snapshots lack history and aggregate measurements.
 Evidence reviewed: SOW-0136 trial and the snapshot contract.
@@ -63,9 +63,11 @@ Artifact impact plan: update operating and testing skills, ingester specificatio
 and README. Split approved deliverables before implementation when needed.
 Open-source reference evidence: inspect the journal SDK and OpenTelemetry sources
 at the versions chosen during design.
-Open decisions: destinations, retention, read access, checks and UI design.
+Open decisions beyond 74A: retention, read access, checks and UI design. The user subsequently approved continuing with the local trial after push.
 
 ## Implications And Decisions
+
+Decisions 73A and 74A confirmed on December 24. SOW-0136 is committed. Expose bounded Prometheus /metrics on the existing loopback reader. Record finite cumulative counters and stage histograms alongside the atomic status snapshot, avoiding any extra sync. Count settled child results separately and observe each parent attempt and batch publication once. Use one registry for scrapes and optional OTLP metrics. Send logs and traces via isolated bounded background work, disabled without configuration. Support direct local Netdata gRPC and HTTP/protobuf for other collectors. Never wait for export in ingestion. Verify against private receivers, including blocked and failing destinations. Publish only fixed categories and approved feed identities for logs and traces. Keep sensitive data out of all project files and test output. Check exact crate releases and test locked builds.
 
 Keep the two service roles. A trial installation change requires separate approval.
 
@@ -76,17 +78,23 @@ and journal proposals before relying on them for dashboard history.
 
 ## Execution Log
 
+### 2026-12-24
+
+The user approved signed checkpoints, push and continuation with the trial. Use SDK 6cff5d20. Preserve the prior release pair and environment, verify the reader first, then restart the idle writer with local gRPC logs and traces. Keep metrics available for scraping. Check delivery before considering collector changes.
+
+Signed local layout checkpoint 05f9342. Added telemetry and coordinated the parser dependency update with SDK SOW-0043. Cargo found zero compatible upgrades. Newer releases of crc32c and memmap2 require revisiting the SDK pins. crypto-common pins generic-array and axum pins matchit.
+
 ### 2026-12-23
 
 Recorded remaining user requests from SOW-0136.
 
 ## Validation
 
-Pending implementation.
+Private receivers exercised gRPC logs, traces and metrics, HTTP/protobuf, compression, partial rejection and stalled export. Queue pressure and histogram boundaries have dedicated tests. Both locked ingester runs passed 199 tests with 30 ignored entries. Formatting and strict all-target Clippy passed. A private thin-LTO writer and independent API confirmed publication, a controlled HTTP 503, five per-feed timings and clean shutdown. Prometheus expfmt parsed 17 families including seven stage histograms and API request durations. SOW audit accepted 0136 and 0137 with unrelated legacy issues elsewhere.
 
 ## Outcome
 
-Planning only.
+Decision 74A implemented in the working tree. Writer measurements travel in the existing atomic snapshot. Only the reader measures API requests. Collector delivery remains opt-in. No production service or collector changes.
 
 ## Lessons Extracted
 
@@ -103,6 +111,6 @@ No regressions recorded.
 ### 2026-12-24 preliminary findings
 
 - Monitor through the existing API. The writer owns settled attempt counts, bytes and stage durations. Preserve cumulative counters or histogram buckets across scrapes within a process lifetime. Polling only the latest row loses intervening attempts. Count publication once at daemon/dispatch.rs:280–289. Keep individual names in feed details, logs and traces. Use bounded outcome and stage labels in Prometheus.
-- The host documents a local OTLP trace receiver and separate Prometheus scraping. No log destination was verified. Keep external delivery optional and test collector failures without changing host monitoring.
+- netdata/netdata @ 5abf65ee8135 supports all three signals on local gRPC port 4317 (otel-ingestor/src/lib.rs:705–720 and packaged otel.yaml:37–49). Live delivery remains unverified. Keep external delivery optional and test collector failures without changing host monitoring.
 - FeedSnapshot::open (store/snapshot.rs:55–94) checks file selection and length. ImmutableReader::open does not validate the page graph (iprange-livedb/src/database.rs:30). Evaluate full SDK validation separately on consistent copies. Distinguish invalid data from incomplete scans. Check membership equality separately from structural checks.
-- The local journal SDK checkout declares Rust 1.91 (rust/Cargo.toml:41), above the ingester's 1.89. Verify the published version before adoption. Rotation and retention are separate policies (journal-log-writer/src/log/config.rs:46–106). Indexed snapshot capture requires excluding writes (docs/Indexed-Snapshots.md:33–37). Evaluate ordinary live readers and test rotation while paging. Decide whether diagnostic gaps are acceptable before choosing a queue or durable transaction history.
+- netdata/systemd-journal-sdk @ 68f5c987834c declares Rust 1.91 (rust/Cargo.toml:41), above the ingester's 1.89. Published systemd-journal-sdk 0.11.0 also requires Rust 1.91. Rotation and retention are separate policies (journal-log-writer/src/log/config.rs:46–106). Indexed snapshot capture requires excluding writes (docs/Indexed-Snapshots.md:33–37). Evaluate ordinary live readers and test rotation while paging. Decide whether diagnostic gaps are acceptable before choosing a queue or durable transaction history.

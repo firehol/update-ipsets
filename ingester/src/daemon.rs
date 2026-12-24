@@ -3,6 +3,7 @@ mod diagnostics;
 mod dispatch;
 mod monitor;
 mod schedule;
+mod telemetry;
 pub(crate) use schedule::seed_failures;
 
 use crate::{
@@ -49,6 +50,7 @@ struct Snapshot {
     feeds: BTreeMap<String, Row>,
     merges: BTreeMap<String, crate::merge::Composition>,
     dropped_logs: u64,
+    metrics: telemetry::Metrics,
     oldest_due: Option<u64>,
     overdue_seconds: u64,
 }
@@ -107,6 +109,7 @@ impl Reporter<'_> {
             phase
         };
         s.dropped_logs = self.monitor.dropped();
+        s.metrics = self.monitor.telemetry.snapshot();
         s.progress_at = now()?;
         if phase == "running" && s.last_known_at.take().is_some() {
             s.feeds.clear();
@@ -138,6 +141,7 @@ impl Reporter<'_> {
                     s.phase = "stopping";
                 }
                 s.dropped_logs = self.monitor.dropped();
+                s.metrics = self.monitor.telemetry.snapshot();
                 s.write(self.path)?;
             }
         }
@@ -175,7 +179,7 @@ pub fn run(
     };
     snapshot.address = monitor.address();
     snapshot.write(&path)?;
-    let reporter = Reporter {
+    let mut reporter = Reporter {
         path: &path,
         snapshot: Mutex::new(snapshot),
         monitor,
@@ -228,6 +232,7 @@ pub fn run(
         reporter.monitor.event(code, None, now()?);
     }
     reporter.monitor.event(phase, None, now()?);
+    reporter.monitor.telemetry.finish();
     reporter.report(phase, &[])?;
     result
 }
@@ -261,7 +266,13 @@ fn compose(
     }
     let time = now()?;
     let failures = active_failures(jobs, time);
-    let report = store::refresh_merges(root, catalog, time, &failures)?;
+    let start = std::time::Instant::now();
+    let report = store::refresh_merges(root, catalog, time, &failures);
+    reporter
+        .monitor
+        .telemetry
+        .duration(telemetry::Stage::Merges, diagnostics::micros(start));
+    let report = report?;
     reporter
         .snapshot
         .lock()
@@ -273,7 +284,8 @@ fn compose(
 fn serve(root: &mut Root, catalog: &Catalog, reporter: &Reporter) -> io::Result<()> {
     let mut rejected = BTreeMap::new();
     let started = now()?;
-    store::recover_reporting(root, catalog, &mut io::sink(), |name, html| {
+    let start = std::time::Instant::now();
+    let recovery = store::recover_reporting(root, catalog, &mut io::sink(), |name, html| {
         reporter
             .monitor
             .event("input_rejected", Some(name.as_str()), started);
@@ -285,8 +297,21 @@ fn serve(root: &mut Root, catalog: &Catalog, reporter: &Reporter) -> io::Result<
                 diagnostics::Failure::InputRejected
             },
         );
+    });
+    reporter
+        .monitor
+        .telemetry
+        .duration(telemetry::Stage::Recovery, diagnostics::micros(start));
+    recovery?;
+    let mut jobs = schedule::load_recovered(root, catalog, now()?, &rejected, |name, kind| {
+        reporter.monitor.telemetry.settled(
+            name.as_str(),
+            kind,
+            None,
+            rejected.get(&name).copied(),
+            false,
+        )
     })?;
-    let mut jobs = schedule::load_recovered(root, catalog, now()?, &rejected)?;
     if catalog.merges.is_empty() {
         reporter.report("running", &jobs)?;
     }

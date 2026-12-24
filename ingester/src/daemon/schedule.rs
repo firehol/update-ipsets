@@ -167,6 +167,9 @@ impl Job {
             .get_mut(name.as_str())
             .unwrap_or(&mut self.record.row)
     }
+    pub fn parent_timing(&self) -> Option<&Timings> {
+        self.record.row.timings.as_ref()
+    }
     pub fn due(&self) -> Option<u64> {
         self.record.row.next_due
     }
@@ -260,6 +263,7 @@ impl Job {
         catalog: &Catalog,
         now: u64,
         rejected: Option<Failure>,
+        recovered: &mut impl FnMut(FeedName, ResultKind),
     ) -> io::Result<()> {
         if !self.path.try_exists()? {
             return Ok(());
@@ -293,7 +297,9 @@ impl Job {
                 && current == self.record.selected
             {
                 self.record.row.error = rejected;
-                return self.finish(root, catalog, &[(self.name, ResultKind::Rejected)], now);
+                self.finish(root, catalog, &[(self.name, ResultKind::Rejected)], now)?;
+                recovered(self.name, ResultKind::Rejected);
+                return Ok(());
             }
             // Recovery may have committed the inbox before this attempt was settled.
             if self.children.is_empty()
@@ -302,6 +308,7 @@ impl Job {
             {
                 let time = self.record.row.last_attempt.unwrap_or(now).min(now);
                 self.finish(root, catalog, &[(self.name, ResultKind::Applied)], time)?;
+                recovered(self.name, ResultKind::Applied);
             } else {
                 self.record.row.next_due = Some(now);
                 self.record.row.status = Status::Pending;
@@ -315,13 +322,14 @@ impl Job {
     }
 }
 pub(super) fn load(root: &Root, catalog: &Catalog, now: u64) -> io::Result<Vec<Job>> {
-    load_recovered(root, catalog, now, &BTreeMap::new())
+    load_recovered(root, catalog, now, &BTreeMap::new(), |_, _| {})
 }
 pub(super) fn load_recovered(
     root: &Root,
     catalog: &Catalog,
     now: u64,
     rejected: &BTreeMap<FeedName, Failure>,
+    mut recovered: impl FnMut(FeedName, ResultKind),
 ) -> io::Result<Vec<Job>> {
     let base = files::dir(root.path(), "data")?;
     let feeds = files::dir(&base, "feeds")?;
@@ -394,7 +402,13 @@ pub(super) fn load_recovered(
             record,
             archive_transition: None,
         };
-        job.restore(root, catalog, now, rejected.get(&name).copied())?;
+        job.restore(
+            root,
+            catalog,
+            now,
+            rejected.get(&name).copied(),
+            &mut recovered,
+        )?;
         job.refresh_archive(root, catalog, now)?;
         jobs.push(job);
     }

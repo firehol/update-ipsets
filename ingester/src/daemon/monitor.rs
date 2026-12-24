@@ -1,4 +1,5 @@
 //! Passive HTTP readers of the daemon's atomic status file and best-effort JSON logs.
+mod requests;
 use crate::layout::Root;
 use std::{
     fs::{self, File},
@@ -21,6 +22,7 @@ const TICK: Duration = Duration::from_millis(50);
 pub(super) struct Monitor {
     server: Option<StatusServer>,
     logs: Logger,
+    pub(super) telemetry: super::telemetry::Telemetry,
 }
 
 pub struct StatusServer {
@@ -46,7 +48,11 @@ impl StatusServer {
             readers: Vec::new(),
         };
         // One stalled client must not hold up the next probe.
+        let scrape = Arc::new(AtomicBool::new(false));
+        let requests = Arc::new(requests::Requests::new());
         for _ in 0..2 {
+            let requests = requests.clone();
+            let scrape = scrape.clone();
             let stop = monitor.stop.clone();
             let socket = listener.clone();
             let path = root.join("run/status.json");
@@ -59,7 +65,7 @@ impl StatusServer {
                             while !stop.load(Relaxed) {
                                 match socket.accept() {
                                     Ok((client, _)) => {
-                                        let _ = serve(client, &path, &stop);
+                                        let _ = serve(client, &path, &stop, &scrape, &requests);
                                     }
                                     Err(_) => thread::park_timeout(TICK),
                                 }
@@ -82,6 +88,7 @@ impl Monitor {
                 .map(|addr| StatusServer::start(root.path(), addr))
                 .transpose()?,
             logs: Logger::start(log_sink())?,
+            telemetry: super::telemetry::Telemetry::start(root.path()),
         })
     }
 
@@ -91,7 +98,20 @@ impl Monitor {
 
     /// Pass only fixed event labels and catalog identities, never diagnostics.
     pub(super) fn event(&self, event: &str, feed: Option<&str>, time: u64) {
+        self.telemetry.event(event, feed);
         self.logs.event(event, feed, time);
+    }
+    pub(super) fn settled(
+        &self,
+        name: &str,
+        kind: super::schedule::ResultKind,
+        row: &super::Row,
+        shared: bool,
+        time: u64,
+    ) {
+        self.telemetry
+            .settled(name, kind, row.timings.as_ref(), row.error, shared);
+        self.logs.event(kind.label(), Some(name), time);
     }
 
     pub(super) fn dropped(&self) -> u64 {
@@ -109,7 +129,14 @@ impl Drop for StatusServer {
     }
 }
 
-fn serve(mut client: TcpStream, path: &Path, stop: &AtomicBool) -> io::Result<()> {
+fn serve(
+    mut client: TcpStream,
+    path: &Path,
+    stop: &AtomicBool,
+    scrape: &AtomicBool,
+    requests: &requests::Requests,
+) -> io::Result<()> {
+    let mut observation = requests.begin();
     client.set_nonblocking(false)?;
     client.set_read_timeout(Some(TICK))?;
     client.set_write_timeout(Some(TICK))?;
@@ -136,7 +163,12 @@ fn serve(mut client: TcpStream, path: &Path, stop: &AtomicBool) -> io::Result<()
             break;
         }
         if used == buffer.len() {
-            return error(client, "431 Request Header Fields Too Large");
+            return error(
+                client,
+                &mut observation,
+                431,
+                "Request Header Fields Too Large",
+            );
         }
     }
     if !active() {
@@ -146,43 +178,63 @@ fn serve(mut client: TcpStream, path: &Path, stop: &AtomicBool) -> io::Result<()
         return Ok(());
     };
     let Ok(line) = std::str::from_utf8(&buffer[..end]) else {
-        return error(client, "400 Bad Request");
+        return error(client, &mut observation, 400, "Bad Request");
     };
     let Some(request) = line.strip_prefix("GET ") else {
-        return error(client, "405 Method Not Allowed");
+        return error(client, &mut observation, 405, "Method Not Allowed");
     };
     let Some(route) = request
         .strip_suffix(" HTTP/1.1")
         .or_else(|| request.strip_suffix(" HTTP/1.0"))
     else {
-        return error(client, "400 Bad Request");
+        return error(client, &mut observation, 400, "Bad Request");
     };
+    observation.route(route);
     let selection = match route {
-        "/status" | "/api/v1/status" => None,
+        "/metrics" | "/status" | "/api/v1/status" => None,
         "/api/v1/feeds" => Some(None),
         _ => match route
             .strip_prefix("/api/v1/feeds/")
             .and_then(|n| iprange_livedb::FeedName::new(n).ok())
         {
             Some(name) => Some(Some(name)),
-            None => return error(client, "404 Not Found"),
+            None => return error(client, &mut observation, 404, "Not Found"),
         },
     };
     // Length and bytes must come from the same inode across atomic replacement.
     if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
-        return error(client, "503 Service Unavailable");
+        return error(client, &mut observation, 503, "Service Unavailable");
     }
     let Ok(status) = File::open(path) else {
-        return error(client, "503 Service Unavailable");
+        return error(client, &mut observation, 503, "Service Unavailable");
     };
-    let (length, mut body): (u64, Box<dyn Read>) = if let Some(name) = selection {
+    struct Scrape<'a>(&'a AtomicBool);
+    impl Drop for Scrape<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Relaxed);
+        }
+    }
+    let mut content_type = "application/json";
+    let _guard;
+    let (length, mut body): (u64, Box<dyn Read>) = if route == "/metrics" {
+        if scrape.swap(true, Relaxed) {
+            return error(client, &mut observation, 503, "Service Unavailable");
+        }
+        _guard = Scrape(scrape);
+        let Some(mut bytes) = super::telemetry::render(status) else {
+            return error(client, &mut observation, 503, "Service Unavailable");
+        };
+        requests.render(&mut bytes);
+        content_type = "text/plain; version=0.0.4; charset=utf-8";
+        (bytes.len() as u64, Box::new(io::Cursor::new(bytes)))
+    } else if let Some(name) = selection {
         let Ok(mut snapshot) =
             serde_json::from_reader::<_, serde_json::Value>(io::BufReader::new(status))
         else {
-            return error(client, "503 Service Unavailable");
+            return error(client, &mut observation, 503, "Service Unavailable");
         };
         let Some(fields) = snapshot.as_object_mut() else {
-            return error(client, "503 Service Unavailable");
+            return error(client, &mut observation, 503, "Service Unavailable");
         };
         fields.remove("merges");
         if let Some(name) = name {
@@ -190,7 +242,7 @@ fn serve(mut client: TcpStream, path: &Path, stop: &AtomicBool) -> io::Result<()
                 .remove("feeds")
                 .and_then(|mut rows| rows.as_object_mut()?.remove(name.as_str()))
             else {
-                return error(client, "404 Not Found");
+                return error(client, &mut observation, 404, "Not Found");
             };
             fields.insert("name".into(), name.as_str().into());
             fields.insert("feed".into(), row);
@@ -200,7 +252,8 @@ fn serve(mut client: TcpStream, path: &Path, stop: &AtomicBool) -> io::Result<()
     } else {
         (status.metadata()?.len(), Box::new(status))
     };
-    let headers = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n");
+    let headers = format!("HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nCache-Control: no-store\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n");
+    observation.status(200);
     client.write_all(headers.as_bytes())?;
     while active() {
         let n = body.read(&mut buffer)?;
@@ -219,10 +272,16 @@ fn serve(mut client: TcpStream, path: &Path, stop: &AtomicBool) -> io::Result<()
     Ok(())
 }
 
-fn error(mut client: TcpStream, status: &str) -> io::Result<()> {
+fn error(
+    mut client: TcpStream,
+    observation: &mut requests::Request,
+    code: u16,
+    status: &str,
+) -> io::Result<()> {
+    observation.status(code);
     client.write_all(
         format!(
-            "HTTP/1.1 {status}\r\nAllow: GET\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            "HTTP/1.1 {code} {status}\r\nAllow: GET\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         )
         .as_bytes(),
     )

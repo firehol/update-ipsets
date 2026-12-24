@@ -586,3 +586,33 @@ The writer needs its user manager for shared transfers and recovery.
 Keep `ProtectHome=tmpfs` and the read-only bind of that account's runtime
 directory together. A host-side manager query alone cannot verify access
 inside the unit. The API needs neither the runtime mount nor the environment.
+
+## Telemetry (decision 74A)
+
+The loopback reader serves GET /metrics from the same atomic status generation
+as the admin routes. One scrape at a time, bounded by the existing listener
+deadline. The writer restarts cumulative counters with its process. Export
+logs and traces on independent bounded workers when configured. OTLP metrics
+are explicitly enabled to avoid duplicate ingestion alongside Prometheus.
+Use only the isolated exporter for OpenTelemetry protocol bindings. Preserve
+the same measurement units and bucket bounds across transports. The inline
+status metrics arrays are implementation details. Use named Prometheus
+series for consumers. Reader-local http_server_request_duration_seconds
+resets on API restart and is available only through Prometheus. Bound labels
+to http_route (templates), http_request_method (GET or other) and
+http_response_status_code. Feed identifiers belong only in traces, logs and API rows.
+
+| Measurement | Operator use and bounded labels |
+| --- | --- |
+| Feed completions | Detect result changes. Six outcomes, including recovered settlements |
+| Ordinary HTTP bodies and final responses | Compare decoded volume with five classes of response, 200, 304, 4xx, 5xx and other |
+| Durations in seconds | Identify slow stages. Seven stage labels with ten finite bounds, overflow, sum and count each |
+| Published feeds | Establish actual batch size against publication count |
+| Writer freshness and backlog | Detect stalled or stopped writers with timestamps, phase flag, active and overdue gauges |
+| Delivery health | Detect failed batches, pending events, local log loss and dropped records. Three signal labels |
+
+One shared attempt may settle multiple feeds. One publication may serve multiple
+attempts. Do not synthesize per-stage values for recovered jobs. Count publication
+once at successful batch completion. Detailed settings and scope are documented
+in the ingester README. No ingestion data, request headers, source URLs or free-form
+error bodies are automatically attached to any export.

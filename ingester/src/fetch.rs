@@ -102,7 +102,14 @@ struct Acquired<R> {
     last_modified: Option<u64>,
     started: Instant,
 }
+#[derive(Default)]
+pub(crate) struct Transfer {
+    pub status: std::sync::atomic::AtomicU16,
+    pub body_bytes: std::sync::atomic::AtomicU64,
+}
+
 pub struct Fetcher {
+    pub(crate) transfer: Option<std::sync::Arc<Transfer>>,
     agent: ureq::Agent,
     max_bytes: u64,
     timeout: Duration,
@@ -138,6 +145,7 @@ impl Fetcher {
             .http_status_as_error(false)
             .build();
         Self {
+            transfer: None,
             agent: config.into(),
             max_bytes,
             timeout,
@@ -371,6 +379,11 @@ impl Fetcher {
                 .map_err(|e| response_error(e.into_io()))?
         };
         let status = response.status().as_u16();
+        if let Some(stats) = &self.transfer {
+            stats
+                .status
+                .store(status, std::sync::atomic::Ordering::Relaxed);
+        }
         #[cfg(test)]
         eprintln!(
             "http {} {} conditional={}",
@@ -496,6 +509,11 @@ impl Fetcher {
                     break;
                 }
                 bytes = bytes.checked_add(length as u64).ok_or(Error::TooLarge)?;
+                if let Some(stats) = &self.transfer {
+                    stats
+                        .body_bytes
+                        .store(bytes, std::sync::atomic::Ordering::Relaxed);
+                }
                 if bytes > self.max_bytes {
                     return Err(Error::TooLarge);
                 }

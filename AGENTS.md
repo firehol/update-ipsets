@@ -295,3 +295,4 @@ Project SOW status: initialized
 ### V4 service boundaries
 
 - Use the ingester README and SOW-0136 for the two-service layout. Never run the legacy installer over an ingester root. The API reads published files without opening the writer lock. Check the descriptor before drawing conclusions from missing, alternate or partially appended files.
+- Ingester monitoring uses writer-owned cumulative observations in run/status.json. Prometheus runs on the existing reader. OTLP logs and traces have independent bounded workers. OTLP metrics are opt-in. See ingester/README.md for scope and tests.

@@ -75,6 +75,15 @@ pub(crate) fn fetch_scheduled(
     source: &Source,
     previous: Option<&Receipt>,
 ) -> Result<Outcome, Error> {
+    fetch_measured(root, feed, source, previous, None)
+}
+pub(crate) fn fetch_measured(
+    root: &Root,
+    feed: FeedName,
+    source: &Source,
+    previous: Option<&Receipt>,
+    transfer: Option<std::sync::Arc<fetch::Transfer>>,
+) -> Result<Outcome, Error> {
     if source
         .roles
         .iter()
@@ -82,7 +91,7 @@ pub(crate) fn fetch_scheduled(
     {
         return Err(Error::ProviderOutsideScope);
     }
-    let fetcher = Fetcher::for_source(source)?;
+    let mut fetcher = Fetcher::for_source(source)?;
     if !source.static_entries.is_empty() {
         let length = source
             .static_entries
@@ -105,6 +114,7 @@ pub(crate) fn fetch_scheduled(
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err(Error::UnsupportedInput);
     }
+    fetcher.transfer = transfer;
     fetcher
         .fetch_shared(root, feed, &url, previous)
         .map_err(Into::into)

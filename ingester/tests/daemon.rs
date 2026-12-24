@@ -71,6 +71,13 @@ impl Fixture {
             .env("NO_PROXY", "127.0.0.1")
             .env("no_proxy", "127.0.0.1")
             .stdout(Stdio::null());
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("OTEL_")
+                || key.to_string_lossy().starts_with("UPDATE_IPSETS_OTEL")
+            {
+                command.env_remove(key);
+            }
+        }
         for key in ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
             command.env_remove(key);
         }
@@ -205,6 +212,11 @@ impl Upstream {
         self.headers().0
     }
     fn headers(&self) -> (TcpStream, String) {
+        let (stream, headers) = self.receive();
+        assert!(headers.contains(SENTINEL));
+        (stream, headers)
+    }
+    fn receive(&self) -> (TcpStream, String) {
         let stream = poll("feed request", || match self.0.accept() {
             Ok((socket, _)) => Some(socket),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => None,
@@ -220,7 +232,6 @@ impl Upstream {
             request.push(byte[0]);
         }
         let headers = String::from_utf8(request).unwrap();
-        assert!(headers.contains(SENTINEL));
         (stream, headers)
     }
 
@@ -707,7 +718,14 @@ fn publication_crosses_acquisition_waves_and_flushes_the_remainder() {
         assert!(pinned.lookup_feed(&format!("peer{i}")).unwrap().is_some());
     }
     reply(last, "200 OK", "192.0.2.3\n");
-    daemon.observe(&f, |s| s["feeds"]["peer5"]["status"] == "applied");
+    let done = daemon.observe(&f, |s| s["feeds"]["peer5"]["status"] == "applied");
+    let metrics = scrape(&done);
+    assert!(metrics.contains("update_ipsets_batch_published_feeds_total 6\n"));
+    assert!(metrics.contains("update_ipsets_duration_seconds_count{stage=\"publication\"} 2\n"));
+    assert!(metrics.contains("update_ipsets_feed_attempts_total{outcome=\"applied\"} 6\n"));
+    assert!(metrics.contains("update_ipsets_source_http_body_bytes_total 60\n"));
+    assert!(metrics.contains("update_ipsets_source_http_responses_total{status=\"200\"} 6\n"));
+    assert!(!metrics.contains("peer"));
     assert!(pinned.lookup_feed("peer5").unwrap().is_none());
     let mut latest = LiveReader::open(&central, &token).unwrap();
     assert_eq!(latest.info().unwrap().transaction_id, 3);
@@ -782,9 +800,12 @@ fn recovered_rejection_keeps_the_weekly_deadline_across_restarts() {
         serde_json::to_vec(&receipt).unwrap(),
     )
     .unwrap();
-    for _ in 0..2 {
+    for expected in [1, 0] {
         let mut daemon = f.start();
         let status = daemon.observe(&f, |s| s["phase"] == "running");
+        assert!(scrape(&status).contains(&format!(
+            "update_ipsets_feed_attempts_total{{outcome=\"input_rejected\"}} {expected}\n"
+        )));
         let row = &status["feeds"]["remote"];
         assert_eq!(row["failures"], 2);
         assert_eq!(row["next_due"], attempt + 604800);
@@ -840,6 +861,9 @@ fn separate_api_follows_writer_without_taking_its_lock() {
     let one = probe_route(&endpoint, "/api/v1/feeds/sample");
     assert_eq!(one["feed"], live["feeds"]["sample"]);
     assert!(one["feed"]["timings"]["attempt_us"].is_u64());
+    let metrics = scrape(&endpoint);
+    assert!(metrics.contains("http_route=\"/api/v1/feeds/{name}\""));
+    assert!(!metrics.contains("sample"));
     writer.signal("-TERM");
     writer.stop(&f);
     assert_eq!(probe(&endpoint)["phase"], "stopped");
@@ -903,3 +927,7 @@ fn invalid_configuration_replaces_stale_running_status() {
     assert_eq!(status["last_known_at"], previous["updated_at"]);
     assert_eq!(status["feeds"], previous["feeds"]);
 }
+
+#[path = "daemon/telemetry.rs"]
+mod telemetry;
+use telemetry::scrape;

@@ -132,8 +132,17 @@ fn complete(
 ) -> io::Result<()> {
     let time = now()?;
     job.finish(root, catalog, results, time)?;
+    let shared = !job.children.is_empty();
+    if shared {
+        let failed = results
+            .iter()
+            .any(|(_, kind)| matches!(kind, Kind::Unavailable | Kind::Rejected | Kind::Failed));
+        monitor
+            .telemetry
+            .parent(job.name.as_str(), job.parent_timing(), failed);
+    }
     for &(name, kind) in results {
-        monitor.event(kind.label(), Some(name.as_str()), time);
+        monitor.settled(name.as_str(), kind, job.row_mut(name), shared, time);
     }
     Ok(())
 }
@@ -188,15 +197,19 @@ pub(super) fn run(
                 let sender = sender.clone();
                 thread::Builder::new().spawn_scoped(scope, move || {
                     let start = Instant::now();
+                    let transfer = std::sync::Arc::<crate::fetch::Transfer>::default();
                     let result = store::validate_source(source).ok().map(|_| {
-                        acquire::fetch_scheduled(
+                        acquire::fetch_measured(
                             shared,
                             name,
                             source,
                             prior.as_ref().map(|s| &s.receipt),
+                            Some(transfer.clone()),
                         )
                     });
-                    let _ = sender.send((index, result, micros(start)));
+                    let elapsed = micros(start);
+                    monitor.telemetry.download(&transfer);
+                    let _ = sender.send((index, result, elapsed));
                 })?;
             }
             drop(sender);
@@ -279,6 +292,10 @@ fn flush(
     let start = Instant::now();
     pending.publish(root)?;
     let publish_us = micros(start);
+    monitor.telemetry.duration(
+        super::telemetry::Stage::Publication(indices.len()),
+        publish_us,
+    );
     for index in indices.drain(..) {
         let job = &mut jobs[index];
         let name = job.name;

@@ -527,3 +527,73 @@ The writer needs its user manager for shared transfers and recovery.
 Keep `ProtectHome=tmpfs` and the read-only bind of that account's runtime
 directory together. A host-side manager query alone cannot verify access
 inside the unit. The API needs neither the runtime mount nor the environment.
+
+## Monitoring feed updates
+
+Scrape `GET /metrics` from the existing loopback API. The writer includes
+cumulative measurements in its atomic status file. Restarting the writer
+resets counters. Restarting the API preserves them. Before the first
+instrumented snapshot or during an overlapping scrape, expect HTTP 503.
+The reader may outlive the writer. Compare `time()` with
+`update_ipsets_heartbeat_timestamp_seconds` and check the service state
+before interpreting a quiet interval.
+
+| Question | Prometheus series |
+| --- | --- |
+| Is the writer progressing? | `update_ipsets_running`, `update_ipsets_active_feeds`, `update_ipsets_progress_timestamp_seconds`, `update_ipsets_overdue_seconds` |
+| How long do API requests take? | `http_server_request_duration_seconds{http_route,http_request_method,http_response_status_code}` histogram |
+| Which results are increasing? | `update_ipsets_feed_attempts_total{outcome}` |
+| How much ordinary source data arrived? | `update_ipsets_source_http_body_bytes_total`, `update_ipsets_source_http_responses_total{status}` |
+| Which stages take time? | `update_ipsets_duration_seconds{stage}` histogram |
+| Are batches effective? | Divide the increase in `update_ipsets_batch_published_feeds_total` by the increase in `update_ipsets_duration_seconds_count{stage="publication"}` |
+| Are exports falling behind? | `update_ipsets_export_failures_total{signal}`, `update_ipsets_export_dropped_total{signal}`, `update_ipsets_export_pending_logs`, `update_ipsets_export_pending_traces` |
+
+Count each settled child result, including settlements completed in recovery.
+An attempt covers one scheduled job. A shared family has one attempt and
+one parent span. Stage times cover measured operations only. Processing
+and acquisition can overlap across feeds. The first shared fetch includes
+the parent download. Publication counts successful ordinary batches once,
+even when several rows share a duration. Provider jobs currently expose
+total time only. HTTP counters cover final responses of ordinary scheduled
+sources and decoded body bytes read for successful HTTP responses.
+They exclude static inputs, provider components, shared transfers,
+redirect hops, headers and compressed wire overhead. Look up individual
+feed diagnoses via `/api/v1/feeds/<name>`.
+
+### OpenTelemetry export
+
+The writer starts no export workers by default. To send logs and traces
+to an approved local gRPC collector, configure the writer environment.
+
+```text
+UPDATE_IPSETS_OTEL=1
+UPDATE_IPSETS_OTEL_PROTOCOL=grpc
+OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4317
+```
+
+Keep Prometheus as the single metrics input unless the collector needs
+OTLP metrics. Opt in with `UPDATE_IPSETS_OTEL_METRICS=1` alongside the
+above settings or supply `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`. Use
+`UPDATE_IPSETS_OTEL_METRIC_INTERVAL` or `OTEL_METRIC_EXPORT_INTERVAL`
+(default 10000 milliseconds, also accepts 10s). Both outputs use the
+same cumulative writer measurements. API request timings are available
+only through Prometheus and reset when the API restarts. Feed lookups share
+the route label `/api/v1/feeds/{name}`. Set `UPDATE_IPSETS_OTEL=0` to disable all
+remote delivery, or set a signal's `OTEL_LOGS_EXPORTER`,
+`OTEL_TRACES_EXPORTER` or `OTEL_METRICS_EXPORTER` to `none`.
+
+The generic OTLP protocol defaults to `http/protobuf`. Use a base URL
+for `OTEL_EXPORTER_OTLP_ENDPOINT` or full per-signal endpoints such as
+`OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`. The project protocol setting takes
+precedence over signal and generic OTLP settings. Supported OTLP settings
+include timeout in milliseconds, comma-separated headers, gzip, PEM CA
+and paired client certificate and key paths. Use only approved public
+resource labels in `OTEL_RESOURCE_ATTRIBUTES` and `OTEL_SERVICE_NAME`.
+These operator-supplied values are forwarded. Never put credentials there.
+
+Logs and traces use separate queues of 256 records and independent workers.
+They include feed names, fixed result categories, measured microseconds
+and known HTTP error status. A full queue discards the new event. Failed
+deliveries are counted without retry. A stopped writer can report pending
+events when the 100 ms drain budget expires. Use the existing durable
+feed files for recovery. Telemetry delivery never controls publication.

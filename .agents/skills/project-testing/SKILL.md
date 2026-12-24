@@ -486,3 +486,11 @@ multiline comment followed by a split HTML doctype.
 Run the store crash matrix and daemon integration tests on private roots. Check passive reads before recovery, pinned handles across two replacements, partial CSV visibility, damaged ledger rejection, and API operation while the writer owns the lock and after it exits. Treat schedule-only directories as unpublished. Verify legacy source hashes separately from normalized ledger hashes.
 
 Exercise /status and /api/v1/status, list and individual feeds, missing snapshots, invalid paths, HTTP status, timeout, HTML rejection across recovery, missing shared settings and two failed starts. Check original observation time, redaction and measured stage durations. Use private fixtures.
+
+### Ingester telemetry
+
+Use private loopback receivers with inherited OTEL settings cleared. Reconcile
+Prometheus and OTLP durations with completed operations, including shared batches
+and recovered settlements. Exercise a stalled receiver, queue overflow, partial
+rejection, disabled export and correlated logs and spans. Do not send test events
+to the installed collector.
