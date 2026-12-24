@@ -52,7 +52,7 @@ fn scheduled_round() -> io::Result<()> {
     let reporter = Reporter {
         path: &status,
         snapshot: Mutex::new(Snapshot::default()),
-        monitor: Monitor::start(&root, "127.0.0.1:0".parse().unwrap())?,
+        monitor: Monitor::start(&root, None)?,
         stop: &stop,
         done: AtomicBool::new(false),
     };

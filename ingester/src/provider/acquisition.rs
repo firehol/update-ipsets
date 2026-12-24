@@ -25,13 +25,16 @@ pub enum Outcome {
 #[derive(Debug)]
 pub enum Error {
     Unavailable,
+    Acquisition(crate::acquire::Error),
     Rejected(io::Error),
     Recovery(io::Error),
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Unavailable => f.write_str("provider acquisition unavailable"),
+            Self::Unavailable | Self::Acquisition(_) => {
+                f.write_str("provider acquisition unavailable")
+            }
             Self::Rejected(e) => write!(f, "provider rejected: {e}"),
             Self::Recovery(_) => f.write_str("provider storage requires recovery"),
         }
@@ -48,6 +51,9 @@ impl From<io::Error> for Error {
     }
 }
 impl Error {
+    fn download(error: fetch::Error) -> Self {
+        Self::Acquisition(crate::acquire::Error::Fetch(error))
+    }
     pub fn requires_recovery(&self) -> bool {
         matches!(self, Self::Recovery(_))
     }
@@ -113,7 +119,7 @@ fn dated(url: &str, clock: u64) -> String {
 }
 fn resolve(input: &Input) -> Result<String, Error> {
     let expanded = crate::acquire::expand(&input.url, |name| std::env::var(name).ok())
-        .map_err(|_| Error::Unavailable)?;
+        .map_err(Error::Acquisition)?;
     if input.format != "caida_prefix2as" || expanded.ends_with(".gz") {
         return Ok(expanded);
     }
@@ -127,9 +133,17 @@ fn resolve(input: &Input) -> Result<String, Error> {
     let mut response = agent
         .get(format!("{expanded}pfx2as-creation.log"))
         .call()
-        .map_err(|_| Error::Unavailable)?;
+        .map_err(|e| {
+            let cause = match e {
+                ureq::Error::StatusCode(code) => fetch::Error::Http(code),
+                other => fetch::response_error(other.into_io()),
+            };
+            Error::download(cause)
+        })?;
     if response.status().as_u16() != 200 {
-        return Err(Error::Unavailable);
+        return Err(Error::download(fetch::Error::Http(
+            response.status().as_u16(),
+        )));
     }
     let path = discovery_path(response.body_mut().as_reader())?;
     Ok(format!("{expanded}{path}"))
@@ -140,7 +154,7 @@ fn discovery_path(reader: impl Read) -> Result<String, Error> {
     reader
         .take((LIMIT + 1) as u64)
         .read_to_end(&mut bytes)
-        .map_err(|_| Error::Unavailable)?;
+        .map_err(|e| Error::download(fetch::response_error(e)))?;
     if bytes.len() > LIMIT {
         return Err(super::invalid("CAIDA discovery limit").into());
     }
@@ -183,7 +197,7 @@ fn run(
     let state = match &result {
         Ok(Outcome::Applied(_) | Outcome::Unchanged(_)) => "success",
         Ok(Outcome::ClockDeferred(_)) => "clock_deferred",
-        Err(Error::Unavailable) => "unavailable",
+        Err(Error::Unavailable | Error::Acquisition(_)) => "unavailable",
         Err(Error::Rejected(_)) => "rejected",
         Err(Error::Recovery(_)) => return result,
     };
@@ -251,14 +265,14 @@ fn run_inner(
         };
         let feed = FeedName::new("body").unwrap();
         let outcome = if let Some(paths) = local {
-            let fetcher = Fetcher::for_source(&options).map_err(|_| Error::Unavailable)?;
+            let fetcher = Fetcher::for_source(&options).map_err(Error::download)?;
             fetcher.accept_component(subroot, feed, File::open(&paths[i])?, None)
         } else {
             let started = Instant::now();
             let url = resolve(input)?;
             let remaining = Duration::from_secs(300).saturating_sub(started.elapsed());
-            let fetcher = Fetcher::for_source_with_timeout(&options, remaining)
-                .map_err(|_| Error::Unavailable)?;
+            let fetcher =
+                Fetcher::for_source_with_timeout(&options, remaining).map_err(Error::download)?;
             let request = fetcher.request_digest(&url);
             let validator = match compatible {
                 Some(m) if m.inputs.get(i).is_some_and(|c| &c.input == input) => {
@@ -290,7 +304,7 @@ fn run_inner(
                 return Err(super::invalid("provider acquired body limit").into())
             }
             Err(e) if e.requires_recovery() => return Err(Error::Recovery(io::Error::other(e))),
-            Err(_) => return Err(Error::Unavailable),
+            Err(e) => return Err(Error::download(e)),
         }
     }
     let result = publish_acquired(root, name, plan, &receipts)?;
@@ -330,7 +344,7 @@ fn publish_acquired(
     }
 }
 fn status(root: &Root, name: FeedName, state: &str, clock: u64) -> io::Result<()> {
-    let state_dir = directory(root.path(), "state")?;
+    let state_dir = directory(root.path(), "data")?;
     let providers = directory(&state_dir, "providers")?;
     let dir = directory(&providers, name.as_str())?;
     let selected = if let Some(m) = publish::current(root, name)? {
@@ -350,7 +364,7 @@ fn status(root: &Root, name: FeedName, state: &str, clock: u64) -> io::Result<()
 pub(super) fn interrupted(root: &Root, name: FeedName) -> io::Result<()> {
     let attempt = root
         .path()
-        .join("state/providers")
+        .join("data/providers")
         .join(name.as_str())
         .join("attempt.json");
     if attempt.try_exists()?
@@ -585,7 +599,9 @@ pub(super) fn recover_inputs(root: &mut Root) -> io::Result<()> {
             }
             Ok(Outcome::ClockDeferred(_)) => status(root, name, "clock_deferred", now()?)?,
             Err(Error::Recovery(e)) => return Err(e),
-            Err(Error::Unavailable) => return Err(io::Error::other("provider replay unavailable")),
+            Err(Error::Unavailable | Error::Acquisition(_)) => {
+                return Err(io::Error::other("provider replay unavailable"))
+            }
         }
     }
     Ok(())
@@ -631,4 +647,20 @@ pub(crate) fn matches_source(m: &Manifest, source: &Source) -> io::Result<bool> 
             .iter()
             .zip(&m.inputs)
             .all(|(input, c)| input == &c.input))
+}
+
+#[test]
+fn discovery_body_timeout_keeps_its_category() {
+    struct Timeout;
+    impl Read for Timeout {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::TimedOut.into())
+        }
+    }
+    assert!(matches!(
+        discovery_path(Timeout),
+        Err(Error::Acquisition(crate::acquire::Error::Fetch(
+            fetch::Error::Timeout
+        )))
+    ));
 }

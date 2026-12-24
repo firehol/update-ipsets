@@ -115,6 +115,18 @@ impl Default for Fetcher {
         Self::new()
     }
 }
+pub(crate) fn response_error(e: io::Error) -> Error {
+    if e.kind() == io::ErrorKind::TimedOut
+        || matches!(
+            e.get_ref().and_then(|v| v.downcast_ref::<ureq::Error>()),
+            Some(ureq::Error::Timeout(_))
+        )
+    {
+        Error::Timeout
+    } else {
+        Error::Transport
+    }
+}
 impl Fetcher {
     pub fn new() -> Self {
         Self::with_limits(MAX_BODY_BYTES, TIMEOUT)
@@ -326,7 +338,9 @@ impl Fetcher {
                 .http_status_as_error(false)
                 .build()
                 .into();
-            let response = direct.run(request.clone()).map_err(|_| Error::Transport)?;
+            let response = direct
+                .run(request.clone())
+                .map_err(|e| response_error(e.into_io()))?;
             if matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
                 request
                     .headers_mut()
@@ -341,7 +355,9 @@ impl Fetcher {
                     .http_status_as_error(false)
                     .build()
                     .into();
-                let full = follow.run(request).map_err(|_| Error::Transport)?;
+                let full = follow
+                    .run(request)
+                    .map_err(|e| response_error(e.into_io()))?;
                 if full.status().as_u16() == 304 {
                     return Err(Error::UnexpectedNotModified);
                 }
@@ -350,7 +366,9 @@ impl Fetcher {
                 response
             }
         } else {
-            self.agent.run(request).map_err(|_| Error::Transport)?
+            self.agent
+                .run(request)
+                .map_err(|e| response_error(e.into_io()))?
         };
         let status = response.status().as_u16();
         #[cfg(test)]
@@ -384,7 +402,7 @@ impl Fetcher {
             prior,
             Acquired {
                 reader: response.body_mut().as_reader(),
-                reader_error: |_| Error::Transport,
+                reader_error: response_error,
                 fetched_at,
                 last_modified,
                 started,

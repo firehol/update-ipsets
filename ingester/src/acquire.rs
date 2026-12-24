@@ -7,6 +7,7 @@ use crate::{
 use iprange_livedb::FeedName;
 use std::{fmt, io};
 mod artifact;
+pub(crate) use artifact::manager_failure;
 pub use artifact::Session;
 #[derive(Debug)]
 pub enum Error {

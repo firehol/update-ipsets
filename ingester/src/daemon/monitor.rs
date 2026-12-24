@@ -19,14 +19,19 @@ const DEADLINE: Duration = Duration::from_secs(1);
 const TICK: Duration = Duration::from_millis(50);
 
 pub(super) struct Monitor {
-    address: SocketAddr,
-    stop: Arc<AtomicBool>,
-    readers: Vec<JoinHandle<()>>,
+    server: Option<StatusServer>,
     logs: Logger,
 }
 
-impl Monitor {
-    pub(super) fn start(root: &Root, bind: SocketAddr) -> io::Result<Self> {
+pub struct StatusServer {
+    address: SocketAddr,
+    stop: Arc<AtomicBool>,
+    readers: Vec<JoinHandle<()>>,
+}
+
+impl StatusServer {
+    /// Serve only published snapshots, even while the ingester owns the root.
+    pub fn start(root: &Path, bind: SocketAddr) -> io::Result<Self> {
         if !bind.ip().is_loopback() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -39,13 +44,12 @@ impl Monitor {
             address: listener.local_addr()?,
             stop: Arc::new(AtomicBool::new(false)),
             readers: Vec::new(),
-            logs: Logger::start(log_sink())?,
         };
         // One stalled client must not hold up the next probe.
         for _ in 0..2 {
             let stop = monitor.stop.clone();
             let socket = listener.clone();
-            let path = root.path().join("run/status.json");
+            let path = root.join("run/status.json");
             monitor
                 .readers
                 .push(
@@ -66,8 +70,23 @@ impl Monitor {
         Ok(monitor)
     }
 
-    pub(super) fn address(&self) -> SocketAddr {
+    pub fn address(&self) -> SocketAddr {
         self.address
+    }
+}
+
+impl Monitor {
+    pub(super) fn start(root: &Root, bind: Option<SocketAddr>) -> io::Result<Self> {
+        Ok(Self {
+            server: bind
+                .map(|addr| StatusServer::start(root.path(), addr))
+                .transpose()?,
+            logs: Logger::start(log_sink())?,
+        })
+    }
+
+    pub(super) fn address(&self) -> Option<SocketAddr> {
+        self.server.as_ref().map(StatusServer::address)
     }
 
     /// Pass only fixed event labels and catalog identities, never diagnostics.
@@ -80,7 +99,7 @@ impl Monitor {
     }
 }
 
-impl Drop for Monitor {
+impl Drop for StatusServer {
     fn drop(&mut self) {
         self.stop.store(true, Relaxed);
         for reader in self.readers.drain(..) {
@@ -123,27 +142,68 @@ fn serve(mut client: TcpStream, path: &Path, stop: &AtomicBool) -> io::Result<()
     if !active() {
         return Ok(());
     }
-    let request = &buffer[..used];
-    if !request.starts_with(b"GET ") {
+    let Some(end) = buffer[..used].windows(2).position(|w| w == b"\r\n") else {
+        return Ok(());
+    };
+    let Ok(line) = std::str::from_utf8(&buffer[..end]) else {
+        return error(client, "400 Bad Request");
+    };
+    let Some(request) = line.strip_prefix("GET ") else {
         return error(client, "405 Method Not Allowed");
-    }
-    if !request.starts_with(b"GET /status HTTP/1.1\r\n")
-        && !request.starts_with(b"GET /status HTTP/1.0\r\n")
-    {
-        return error(client, "404 Not Found");
-    }
+    };
+    let Some(route) = request
+        .strip_suffix(" HTTP/1.1")
+        .or_else(|| request.strip_suffix(" HTTP/1.0"))
+    else {
+        return error(client, "400 Bad Request");
+    };
+    let selection = match route {
+        "/status" | "/api/v1/status" => None,
+        "/api/v1/feeds" => Some(None),
+        _ => match route
+            .strip_prefix("/api/v1/feeds/")
+            .and_then(|n| iprange_livedb::FeedName::new(n).ok())
+        {
+            Some(name) => Some(Some(name)),
+            None => return error(client, "404 Not Found"),
+        },
+    };
     // Length and bytes must come from the same inode across atomic replacement.
     if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
         return error(client, "503 Service Unavailable");
     }
-    let Ok(mut status) = File::open(path) else {
+    let Ok(status) = File::open(path) else {
         return error(client, "503 Service Unavailable");
     };
-    let length = status.metadata()?.len();
+    let (length, mut body): (u64, Box<dyn Read>) = if let Some(name) = selection {
+        let Ok(mut snapshot) =
+            serde_json::from_reader::<_, serde_json::Value>(io::BufReader::new(status))
+        else {
+            return error(client, "503 Service Unavailable");
+        };
+        let Some(fields) = snapshot.as_object_mut() else {
+            return error(client, "503 Service Unavailable");
+        };
+        fields.remove("merges");
+        if let Some(name) = name {
+            let Some(row) = fields
+                .remove("feeds")
+                .and_then(|mut rows| rows.as_object_mut()?.remove(name.as_str()))
+            else {
+                return error(client, "404 Not Found");
+            };
+            fields.insert("name".into(), name.as_str().into());
+            fields.insert("feed".into(), row);
+        }
+        let bytes = serde_json::to_vec(&snapshot).map_err(io::Error::other)?;
+        (bytes.len() as u64, Box::new(io::Cursor::new(bytes)))
+    } else {
+        (status.metadata()?.len(), Box::new(status))
+    };
     let headers = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n");
     client.write_all(headers.as_bytes())?;
     while active() {
-        let n = status.read(&mut buffer)?;
+        let n = body.read(&mut buffer)?;
         if n == 0 {
             break;
         }

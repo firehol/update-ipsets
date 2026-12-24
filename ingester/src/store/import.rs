@@ -92,7 +92,6 @@ struct PendingFile {
     path: PathBuf,
     length: u64,
     digest: String,
-    raw: bool,
 }
 
 impl PendingFile {
@@ -100,9 +99,6 @@ impl PendingFile {
         self.file.sync_all()?;
         if ledger::digest(&self.path)? != (self.length, self.digest) {
             return Err(bad());
-        }
-        if self.raw {
-            sync_dir(self.path.parent().ok_or_else(bad)?)?;
         }
         Ok(())
     }
@@ -157,7 +153,6 @@ fn copy_raw(
             path: cache.to_owned(),
             length,
             digest: digest.clone(),
-            raw: true,
         })
         .map_err(|_| bad())?;
     a.source.insert(key, computed);
@@ -441,7 +436,7 @@ fn one(
     if parent.is_none() && !lib.try_exists()? && !raw.try_exists()? {
         return Ok(None);
     }
-    let dir = root.path().join("state/feeds").join(name);
+    let dir = root.path().join("data/feeds").join(name);
     fs::create_dir(&dir)?;
     let p = Paths::at(root, feed, dir);
     let a = report.entry(name.into()).or_default();
@@ -449,9 +444,7 @@ fn one(
         ledgers(base, &lib, &p, a, pending)?;
         let mut hash = None;
         if raw.try_exists()? {
-            let dir = root.path().join("spool/cache").join(name);
-            fs::create_dir(&dir)?;
-            hash = Some(copy_raw(base, &raw, &dir.join("body"), a, pending)?);
+            hash = Some(copy_raw(base, &raw, &p.dir.join("raw"), a, pending)?);
             a.raw_available = true;
         }
         if parent.is_none() && !latest.try_exists()? {
@@ -545,6 +538,10 @@ fn prepare(
         .and_then(|v| u32::try_from(v).ok())
         .ok_or_else(bad)?;
     let state = FeedState {
+        alternate: false,
+        raw_available: a.raw_available,
+        ledger_bytes: snapshot::lengths(&p.dir)?,
+
         observations: a
             .ledgers
             .get("history.csv")
@@ -748,12 +745,11 @@ pub fn import_history(
     sync_dir(dest)?;
     sync_dir(dest.canonicalize()?.parent().ok_or_else(bad)?)?;
     let root = Root::open_import(dest)?;
-    let state = root.path().join("state");
+    let state = root.path().join("data");
     let feeds = state.join("feeds");
     let central = state.join("central");
     let spool = root.path().join("spool");
-    let cache = spool.join("cache");
-    for dir in [&state, &feeds, &central, &cache] {
+    for dir in [&state, &feeds, &central] {
         fs::create_dir(dir)?;
     }
     let jobs: Vec<_> = catalog
@@ -809,7 +805,6 @@ pub fn import_history(
         &feeds,
         &central,
         &state,
-        &cache,
         &spool.join("fetch"),
         &spool.join("inbox"),
         &spool,
@@ -845,7 +840,6 @@ mod tests {
                     path,
                     length: 8,
                     digest: crate::hash::hex(&Sha256::digest(b"100,2,2\n")),
-                    raw: false,
                 })
                 .unwrap();
             Ok(())

@@ -12,11 +12,34 @@ use std::{
 
 mod job;
 mod manager;
+pub(crate) use manager::manager_failure;
 mod round;
 
-struct CachedFailure {
-    message: String,
-    fatal: bool,
+enum CachedFailure {
+    MissingEnvironment,
+    Manager,
+    Storage(String),
+    Transfer(String),
+}
+
+impl CachedFailure {
+    fn capture(error: Error) -> Self {
+        match error {
+            Error::MissingEnvironment => Self::MissingEnvironment,
+            Error::Artifact(ref e) if manager_failure(e) => Self::Manager,
+            e if e.requires_recovery() => Self::Storage(e.to_string()),
+            e => Self::Transfer(e.to_string()),
+        }
+    }
+
+    fn replay(&self) -> Error {
+        match self {
+            Self::MissingEnvironment => Error::MissingEnvironment,
+            Self::Manager => Error::Artifact(manager::error()),
+            Self::Storage(message) => Error::Artifact(io::Error::other(message.clone())),
+            Self::Transfer(message) => Error::ArtifactUnavailable(message.clone()),
+        }
+    }
 }
 
 /// A failed parent stays failed for this pass; cached older bytes are not substituted.
@@ -86,18 +109,9 @@ impl Session {
                     }
                     Ok(path)
                 })
-                .map_err(|e| CachedFailure {
-                    fatal: e.requires_recovery(),
-                    message: e.to_string(),
-                })
+                .map_err(CachedFailure::capture)
         });
-        let raw = raw.as_ref().map_err(|e| {
-            if e.fatal {
-                Error::Artifact(io::Error::other(e.message.clone()))
-            } else {
-                Error::ArtifactUnavailable(e.message.clone())
-            }
-        })?;
+        let raw = raw.as_ref().map_err(CachedFailure::replay)?;
         Ok(raw)
     }
 }

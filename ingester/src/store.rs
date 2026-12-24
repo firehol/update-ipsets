@@ -7,10 +7,13 @@ pub(crate) mod artifact;
 mod batch;
 pub(crate) mod files;
 mod ledger;
+mod snapshot;
 pub(crate) use batch::Batch;
 pub(crate) use ledger::digest;
+pub use snapshot::FeedSnapshot;
 mod rejection;
 pub use rejection::is_rejected;
+pub(crate) use rejection::rejected_html;
 pub(crate) mod sdk;
 mod source;
 mod windows;
@@ -94,6 +97,9 @@ pub struct FilterCounts {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FeedState {
+    pub alternate: bool,
+    pub raw_available: bool,
+    pub ledger_bytes: BTreeMap<String, u64>,
     #[serde(default)]
     pub observations: u64,
     pub receipt: Receipt,
@@ -120,6 +126,7 @@ struct Paths {
     dir: PathBuf,
     apply: PathBuf,
     current: PathBuf,
+    alternate: bool,
     first: PathBuf,
     recent: PathBuf,
     central: PathBuf,
@@ -127,32 +134,42 @@ struct Paths {
 }
 impl Paths {
     fn new(root: &Root, feed: FeedName) -> io::Result<Self> {
-        let state = files::dir(root.path(), "state")?;
-        let feeds = files::dir(&state, "feeds")?;
+        let data = files::dir(root.path(), "data")?;
+        let feeds = files::dir(&data, "feeds")?;
         let dir = files::dir(&feeds, feed.as_str())?;
         files::dir(&dir, "apply")?;
-        files::dir(&state, "central")?;
-        Ok(Self::at(root, feed, dir))
+        files::dir(&data, "central")?;
+        let mut paths = Self::at(root, feed, dir);
+        if let Some(prior) = state(root, feed)? {
+            // A crash after descriptor publication must resume on the same slot.
+            let pending = paths.apply.join("intent.json");
+            let published = pending.try_exists()?
+                && files::read_json::<Intent>(&pending)?.id == Identity::from_state(feed, &prior);
+            paths.alternate = prior.alternate == published;
+            paths.current = paths.dir.join(snapshot::current(paths.alternate));
+        }
+        Ok(paths)
     }
     fn at(root: &Root, feed: FeedName, dir: PathBuf) -> Self {
         Self {
             feed,
-            current: dir.join("current.ipv4.v4"),
+            alternate: false,
+            current: dir.join(snapshot::current(false)),
             first: dir.join("first_seen.ipv4.v4"),
             recent: dir.join("recent_removed.ipv4.v4"),
             inbox: root.path().join("spool/inbox").join(feed.as_str()),
             apply: dir.join("apply"),
             dir,
-            central: root.path().join("state/central/ipv4.v4"),
+            central: root.path().join("data/central/ipv4.v4"),
         }
     }
 }
 pub fn state(root: &Root, feed: FeedName) -> io::Result<Option<FeedState>> {
     let path = root
         .path()
-        .join("state/feeds")
+        .join("data/feeds")
         .join(feed.as_str())
-        .join("feed.json");
+        .join("metadata.json");
     if path.try_exists()? {
         files::read_json(&path).map(Some)
     } else {
@@ -261,7 +278,7 @@ fn apply_intent(
     let journal = prepare_intent(root, paths, intent, diagnostics)?;
     workflow::central(&[(paths, &journal)])?;
     checkpoint("central");
-    finish_intent(root, paths, intent, journal)
+    finish_intent(paths, intent, journal)
 }
 
 fn prepare_intent(
@@ -271,8 +288,8 @@ fn prepare_intent(
     diagnostics: &mut impl Write,
 ) -> io::Result<Journal> {
     if paths.apply.join("rejected.json").try_exists()? {
-        rejection::finish(paths)?;
-        return Err(rejection::reported());
+        let reason = rejection::finish(paths)?;
+        return Err(rejection::reported(&reason));
     }
     if intent.id.policy_version > 1 {
         return Err(io::Error::other("unsupported ingestion policy version"));
@@ -305,7 +322,7 @@ fn prepare_intent(
                     format_args!("{}: {reason}", paths.feed.as_str()),
                 );
                 rejection::begin(paths, intent, &reason)?;
-                return Err(rejection::reported());
+                return Err(rejection::reported(&reason));
             }
             let constructor = if intent.id.policy_version == 0 {
                 Parser::legacy
@@ -336,7 +353,7 @@ fn prepare_intent(
                     format_args!("{}: {reason}", paths.feed.as_str()),
                 );
                 rejection::begin(paths, intent, reason)?;
-                return Err(rejection::reported());
+                return Err(rejection::reported(reason));
             }
             result?;
         }
@@ -360,25 +377,47 @@ fn prepare_intent(
     Ok(journal)
 }
 
-fn finish_intent(
-    root: &Root,
-    paths: &Paths,
-    intent: &Intent,
-    journal: Journal,
-) -> io::Result<FeedState> {
-    files::json(&paths.dir.join("feed.json"), &journal.state)?;
-    checkpoint("feed_state");
-    if intent.parent.is_none() && !intent.derived {
-        let cache = files::dir(&files::dir(root.path(), "spool")?, "cache")?;
-        let cache = files::dir(&cache, paths.feed.as_str())?;
-        let tmp = cache.join("body.pending");
+fn finish_intent(paths: &Paths, intent: &Intent, journal: Journal) -> io::Result<FeedState> {
+    if journal.state.alternate != paths.alternate {
+        return Err(io::Error::other("publication slot mismatch"));
+    }
+    let descriptor = paths.dir.join("metadata.json");
+    let already_visible = descriptor.try_exists()?
+        && Identity::from_state(paths.feed, &files::read_json(&descriptor)?) == intent.id;
+    if journal.state.raw_available && !already_visible {
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+        let tmp = paths.dir.join("raw.tmp");
         let mut out = File::create(&tmp)?;
-        io::copy(&mut File::open(paths.inbox.join("body"))?, &mut out)?;
+        let mut input = File::open(paths.inbox.join("body"))?;
+        let mut digest = Sha256::new();
+        let mut buf = [0; 65536];
+        loop {
+            let n = input.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            digest.update(&buf[..n]);
+            out.write_all(&buf[..n])?;
+        }
+        if crate::hash::hex(&digest.finalize()) != journal.state.receipt.hash {
+            return Err(io::Error::other("raw body changed during publication"));
+        }
         out.sync_all()?;
         drop(out);
-        fs::rename(tmp, cache.join("body"))?;
-        crate::layout::sync_dir(&cache)?;
+        fs::rename(tmp, paths.dir.join(journal.state.raw_file()))?;
+        crate::layout::sync_dir(&paths.dir)?;
     }
+    checkpoint("raw");
+    if !already_visible {
+        files::json(&descriptor, &journal.state)?;
+    } else if journal.state.raw_available
+        && ledger::digest(&paths.dir.join(journal.state.raw_file()))?.1
+            != journal.state.receipt.hash
+    {
+        return Err(io::Error::other("published raw body checksum mismatch"));
+    }
+    checkpoint("feed_state");
     files::json(&paths.apply.join("done.json"), &intent.id)?;
     checkpoint("done");
     cleanup(paths)?;
@@ -391,13 +430,16 @@ fn decode_identity(bytes: Option<Vec<u8>>) -> io::Result<Option<Identity>> {
 }
 fn cleanup(paths: &Paths) -> io::Result<()> {
     let id: Identity = files::read_json(&paths.apply.join("done.json"))?;
-    let state: FeedState = files::read_json(&paths.dir.join("feed.json"))?;
+    let state: FeedState = files::read_json(&paths.dir.join("metadata.json"))?;
     if id.feed != paths.feed.as_str()
         || id.stamp != state.receipt.stamp
         || id.hash != state.receipt.hash
     {
         return Err(io::Error::other("cleanup identity mismatch"));
     }
+    // Already-open descriptors remain usable after these names are retired.
+    files::remove(&paths.dir.join(snapshot::current(!state.alternate)))?;
+    files::remove(&paths.dir.join(snapshot::raw(!state.alternate)))?;
     if paths.inbox.try_exists()? {
         if paths.inbox.join("receipt.json").try_exists()? {
             let receipt: Receipt = files::read_json(&paths.inbox.join("receipt.json"))?;

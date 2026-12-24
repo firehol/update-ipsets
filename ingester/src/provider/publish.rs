@@ -54,7 +54,7 @@ pub struct Reader {
     pub ipv6: Option<ImmutableReader>,
 }
 pub(super) fn base(root: &Root, name: FeedName) -> PathBuf {
-    root.path().join("state/providers").join(name.as_str())
+    root.path().join("data/providers").join(name.as_str())
 }
 pub fn current(root: &Root, name: FeedName) -> io::Result<Option<Manifest>> {
     let path = base(root, name).join("current.json");
@@ -179,7 +179,7 @@ pub(super) fn publish(
     bodies: &[PathBuf],
     stamp: u32,
 ) -> io::Result<Manifest> {
-    let state = directory(root.path(), "state")?;
+    let state = directory(root.path(), "data")?;
     let providers = directory(&state, "providers")?;
     let dir = directory(&providers, name.as_str())?;
     let apply = directory(&dir, "apply")?;

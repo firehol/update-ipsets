@@ -77,7 +77,7 @@ fn quarantine_and_cleanup_resume_without_replacing_current() {
         recover(&mut root).unwrap();
         recover(&mut root).unwrap();
         assert_eq!(open(&root, name).unwrap().unwrap().manifest, old);
-        let dir = f.0.join("state/providers/test");
+        let dir = f.0.join("data/providers/test");
         let archive = fs::read_dir(dir.join("quarantine"))
             .unwrap()
             .next()
@@ -140,7 +140,7 @@ fn retained_limit_counts_every_generation_before_a_dual_build() {
     let (mut root, name, inputs, paths) = staged(&f, ROW);
     let old = publish::publish(&mut root, name, "asn", inputs.clone(), &paths, 100).unwrap();
     recovery::finish(&root, name).unwrap();
-    let generations = f.0.join("state/providers/test/generations");
+    let generations = f.0.join("data/providers/test/generations");
     // Sparse fixtures reserve logical bytes without allocating gigabytes of storage.
     for i in 1..=13 {
         let dir = generations.join(format!("{i:064x}"));
@@ -209,7 +209,7 @@ fn settled_replay_keeps_inbox_if_a_selected_family_disappears() {
     let m = publish::publish(&mut root, name, "asn", inputs, &paths, 100).unwrap();
     recovery::finish(&root, name).unwrap();
     let family =
-        f.0.join("state/providers/test/generations")
+        f.0.join("data/providers/test/generations")
             .join(m.generation)
             .join("ipv6.v4");
     let saved = f.0.join("saved.v4");
@@ -246,7 +246,7 @@ fn legacy_selection_and_held_reader_survive_bundle_replacement() {
         ipv4: true,
         ipv6: true,
     };
-    let dir = f.0.join("state/providers/test");
+    let dir = f.0.join("data/providers/test");
     fs::create_dir_all(dir.join("apply")).unwrap();
     let intent = publish::Intent {
         manifest: legacy.clone(),
@@ -364,19 +364,23 @@ fn conditional_provider_refresh_requires_every_component_and_matching_identity()
     assert_eq!(first.inputs[0], second.inputs[0]);
     assert_ne!(first.inputs[1], second.inputs[1]);
     let dir =
-        f.0.join("state/providers/test/generations")
+        f.0.join("data/providers/test/generations")
             .join(&second.generation);
     assert_eq!(fs::read(dir.join("component1")).unwrap(), expected);
     assert!(matches!(
         ingest(&mut root, name, &source),
-        Err(Error::Unavailable)
+        Err(Error::Acquisition(crate::acquire::Error::Fetch(
+            crate::fetch::Error::Http(503)
+        )))
     ));
     recover(&mut root).unwrap();
     assert!(matches!(ingest(&mut root,name,&source).unwrap(),Outcome::Unchanged(m) if m==second));
     source.provider_inputs[0].url = format!("{base}/moved");
     assert!(matches!(
         ingest(&mut root, name, &source),
-        Err(Error::Unavailable)
+        Err(Error::Acquisition(crate::acquire::Error::Fetch(
+            crate::fetch::Error::UnexpectedNotModified
+        )))
     ));
     serve.join().unwrap();
     assert_eq!(current(&root, name).unwrap().as_ref(), Some(&second));
@@ -422,7 +426,7 @@ fn retirement_preserves_unknown_residue_and_refuses_ambiguous_cleanup() {
     );
     let second = publish::publish(&mut root, name, "asn", inputs, &paths, 101).unwrap();
     let old =
-        f.0.join("state/providers/test/generations")
+        f.0.join("data/providers/test/generations")
             .join(first.generation);
     fs::write(old.join("unowned"), b"preserve").unwrap();
     assert!(recovery::finish(&root, name).is_err());
@@ -445,7 +449,7 @@ fn damaged_predecessor_cannot_be_replaced_before_retirement_checks() {
         f.gzip("new.gz", "2.0.0.0\t2.0.0.9\t64513\tZZ\tNew\n"),
     );
     let old =
-        f.0.join("state/providers/test/generations")
+        f.0.join("data/providers/test/generations")
             .join(&first.generation);
     fs::write(old.join("component0"), b"damaged").unwrap();
     assert!(publish::publish(&mut root, name, "asn", inputs, &paths, 101).is_err());

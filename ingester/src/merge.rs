@@ -116,10 +116,11 @@ impl Composition {
             .chain(&excluded)
             .map(|name| {
                 sdk::check(ImmutableReader::open(
-                    root.path()
-                        .join("state/feeds")
-                        .join(name.as_str())
-                        .join("current.ipv4.v4"),
+                    root.path().join("data/feeds").join(name.as_str()).join(
+                        crate::store::state(root, *name)?
+                            .ok_or_else(|| io::Error::other("missing merge input"))?
+                            .current_file(),
+                    ),
                 ))
             })
             .collect::<io::Result<Vec<_>>>()?;

@@ -122,7 +122,7 @@ impl Session {
         }
         match self.parents.get(&parent) {
             Some(Ok(_)) => files::remove(&round.marker())?,
-            Some(Err(e)) if e.fatal => return Err(invalid()),
+            Some(Err(CachedFailure::Manager | CachedFailure::Storage(_))) => return Err(invalid()),
             _ => {}
         }
         self.parents.clear();

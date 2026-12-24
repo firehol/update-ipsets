@@ -107,10 +107,13 @@ fn legacy_pending_updates_keep_their_original_policy() {
             assert_eq!(accepted, crate::fetch::Outcome::Unchanged);
             assert!(!paths.inbox.exists());
             assert_eq!(state.filtered, FilterCounts::default());
-            let saved_state = fs::read(paths.dir.join("feed.json")).unwrap();
+            let saved_state = fs::read(paths.dir.join("metadata.json")).unwrap();
             let saved_history = fs::read(paths.dir.join("history.csv")).unwrap();
             recover(&mut root, &catalog(), &mut io::sink()).unwrap();
-            assert_eq!(fs::read(paths.dir.join("feed.json")).unwrap(), saved_state);
+            assert_eq!(
+                fs::read(paths.dir.join("metadata.json")).unwrap(),
+                saved_state
+            );
             assert_eq!(
                 fs::read(paths.dir.join("history.csv")).unwrap(),
                 saved_history
@@ -146,10 +149,12 @@ fn run(root: &mut Root, stamp: u32, body: &str) -> FeedState {
 }
 fn ranges(root: &Root, name: &str) -> Vec<(u32, u32)> {
     let r = ImmutableReader::open(
-        root.path()
-            .join("state/feeds")
-            .join(name)
-            .join("current.ipv4.v4"),
+        root.path().join("data/feeds").join(name).join(
+            state(root, FeedName::new(name).unwrap())
+                .unwrap()
+                .unwrap()
+                .current_file(),
+        ),
     )
     .unwrap();
     let mut s = r.named_feed_source_v4(name).unwrap();
@@ -160,7 +165,7 @@ fn ranges(root: &Root, name: &str) -> Vec<(u32, u32)> {
     out
 }
 fn assert_central(root: &Root) {
-    let mut reader = sdk::reader(&root.path().join("state/central/ipv4.v4")).unwrap();
+    let mut reader = sdk::reader(&root.path().join("data/central/ipv4.v4")).unwrap();
     let ids: BTreeMap<String, Identity> =
         serde_json::from_slice(&reader.metadata_json().unwrap().unwrap()).unwrap();
     for name in ["testfeed", "testfeed_1d", "testfeed_7d"] {
@@ -206,14 +211,14 @@ fn snapshot(root: &Root) -> BTreeMap<String, Vec<u8>> {
     let mut result = BTreeMap::new();
     for name in ["testfeed", "testfeed_1d", "testfeed_7d"] {
         for file in [
-            "feed.json",
+            "metadata.json",
             "history.csv",
             "changesets.csv",
             "retention.csv",
         ] {
             result.insert(
                 format!("{name}/{file}"),
-                fs::read(root.path().join("state/feeds").join(name).join(file)).unwrap(),
+                fs::read(root.path().join("data/feeds").join(name).join(file)).unwrap(),
             );
         }
         result.insert(
@@ -221,7 +226,7 @@ fn snapshot(root: &Root) -> BTreeMap<String, Vec<u8>> {
             format!("{:?}", ranges(root, name)).into_bytes(),
         );
         for file in ["first_seen.ipv4.v4", "recent_removed.ipv4.v4"] {
-            let path = root.path().join("state/feeds").join(name).join(file);
+            let path = root.path().join("data/feeds").join(name).join(file);
             if !path.exists() {
                 continue;
             }
@@ -243,7 +248,7 @@ fn snapshot(root: &Root) -> BTreeMap<String, Vec<u8>> {
             );
             sdk::close_reader(&mut reader).unwrap();
         }
-        let mut central = sdk::reader(&root.path().join("state/central/ipv4.v4")).unwrap();
+        let mut central = sdk::reader(&root.path().join("data/central/ipv4.v4")).unwrap();
         let mut values = Vec::new();
         {
             let mut source = central.named_feed_source_v4(name).unwrap();
@@ -272,7 +277,7 @@ fn updates_windows_and_unchanged_membership() {
     let next = run(&mut root, 203600, "1.0.0.2\n1.0.0.3\n");
     assert_eq!((next.addresses, next.added, next.removed), (2, 1, 1));
     let mut first =
-        sdk::reader(&root.path().join("state/feeds/testfeed/first_seen.ipv4.v4")).unwrap();
+        sdk::reader(&root.path().join("data/feeds/testfeed/first_seen.ipv4.v4")).unwrap();
     let mut values = Vec::new();
     {
         let mut source = first.direct_range_source_v4().unwrap();
@@ -289,7 +294,7 @@ fn updates_windows_and_unchanged_membership() {
         ]
     );
     let retention =
-        fs::read_to_string(root.path().join("state/feeds/testfeed/retention.csv")).unwrap();
+        fs::read_to_string(root.path().join("data/feeds/testfeed/retention.csv")).unwrap();
     assert_eq!(
         retention,
         "date_removed,date_added,hours,ips\n203600,200000,1,1\n"
@@ -327,7 +332,7 @@ fn process_crashes_replay_without_duplicate_history() {
     let mut root = Root::open(&baseline.0).unwrap();
     run(&mut root, 200000, &initial);
     let retention_len = |root: &Root| {
-        fs::metadata(root.path().join("state/feeds/testfeed/retention.csv"))
+        fs::metadata(root.path().join("data/feeds/testfeed/retention.csv"))
             .unwrap()
             .len()
     };
@@ -344,6 +349,7 @@ fn process_crashes_replay_without_duplicate_history() {
         "ledgers",
         "recent",
         "central",
+        "raw",
         "feed_state",
         "done",
         "cleanup.body",
@@ -363,6 +369,38 @@ fn process_crashes_replay_without_duplicate_history() {
             .unwrap();
         assert_eq!(status.code(), Some(86), "{point}");
         let mut root = Root::open(&f.0).unwrap();
+        let mut visible = FeedSnapshot::open(root.path(), feed()).unwrap().unwrap();
+        let advanced = matches!(
+            point,
+            "feed_state" | "done" | "cleanup.body" | "cleanup.receipt" | "window"
+        );
+        assert_eq!(
+            visible.metadata.receipt.stamp,
+            if advanced { 203600 } else { 200000 },
+            "{point}"
+        );
+        let mut raw = String::new();
+        std::io::Read::read_to_string(visible.raw.as_mut().unwrap(), &mut raw).unwrap();
+        assert_eq!(
+            raw,
+            if advanced {
+                "1.0.0.3\n1.0.0.5\n"
+            } else {
+                initial.as_str()
+            },
+            "{point}"
+        );
+        let mut retention = Vec::new();
+        std::io::Read::read_to_end(
+            visible.ledgers.get_mut("retention.csv").unwrap(),
+            &mut retention,
+        )
+        .unwrap();
+        assert_eq!(
+            retention.len() as u64,
+            if advanced { complete } else { before },
+            "{point}"
+        );
         if point == "ledger.retention.csv.partial" {
             let partial = retention_len(&root);
             assert!(
@@ -397,7 +435,11 @@ fn downloaded_body_matches_c() {
     for name in ["dshield", "feodo"] {
         let source = &catalog.sources[&FeedName::new(name).unwrap()];
         let pipeline = crate::extract::Pipeline::new(&source.processor).unwrap();
-        let raw = File::open(root.path().join("spool/cache").join(name).join("body")).unwrap();
+        let raw = FeedSnapshot::open(root.path(), FeedName::new(name).unwrap())
+            .unwrap()
+            .unwrap()
+            .raw
+            .unwrap();
         let input = root.path().join(format!("{name}.oracle-input"));
         let mut output = File::create(&input).unwrap();
         io::copy(&mut pipeline.reader(BufReader::new(raw)), &mut output).unwrap();
@@ -522,7 +564,7 @@ fn policy_counts_survive_process_exit_before_publication() {
     let before = snapshot(&root);
     recover(&mut root, &catalog(), &mut io::sink()).unwrap();
     assert_eq!(before, snapshot(&root));
-    for entry in fs::read_dir(root.path().join("state/feeds/testfeed")).unwrap() {
+    for entry in fs::read_dir(root.path().join("data/feeds/testfeed")).unwrap() {
         assert!(
             !entry
                 .unwrap()
@@ -556,7 +598,7 @@ fn rejected_updates_preserve_history_deduplicate_and_allow_changed_input() {
         recover(&mut root, &catalog(), &mut io::sink()).unwrap();
         assert_eq!(before, snapshot(&root));
     }
-    let directory = root.path().join("state/feeds/testfeed/quarantine");
+    let directory = root.path().join("data/feeds/testfeed/quarantine");
     let records: Vec<_> = fs::read_dir(&directory)
         .unwrap()
         .map(|e| e.unwrap().path())
@@ -615,7 +657,7 @@ fn rejection_crashes_preserve_evidence_and_committed_history() {
         }
         assert_eq!(before, snapshot(&root), "{point}");
         assert!(!root.path().join("spool/inbox/testfeed").exists());
-        let directory = root.path().join("state/feeds/testfeed/quarantine");
+        let directory = root.path().join("data/feeds/testfeed/quarantine");
         let records: Vec<_> = fs::read_dir(directory)
             .unwrap()
             .map(|e| e.unwrap().path())
@@ -635,7 +677,7 @@ fn corruption_and_published_updates_cannot_be_quarantined() {
     let error = apply(&mut root, feed(), &rejection_config(), &mut io::sink()).unwrap_err();
     assert!(!is_rejected(&error));
     assert_eq!(before, snapshot(&root));
-    assert!(!root.path().join("state/feeds/testfeed/quarantine").exists());
+    assert!(!root.path().join("data/feeds/testfeed/quarantine").exists());
     let paths = Paths::new(&root, feed()).unwrap();
     let intent = Intent {
         derived: false,
@@ -722,16 +764,17 @@ fn cached_catalog_matches_c() {
     let mut c_rejected = 0;
     let mut dns_rejected = 0;
     for (feed, source) in catalog.sources {
+        let published = state(&root, feed).unwrap();
         let body = root
             .path()
-            .join("spool/cache")
+            .join("data/feeds")
             .join(feed.as_str())
-            .join("body");
-        let current = root
-            .path()
-            .join("state/feeds")
-            .join(feed.as_str())
-            .join("current.ipv4.v4");
+            .join(published.as_ref().map_or("raw", |m| m.raw_file()));
+        let current = root.path().join("data/feeds").join(feed.as_str()).join(
+            published
+                .as_ref()
+                .map_or("current.ipv4.v4", |m| m.current_file()),
+        );
         if !body.try_exists().unwrap() || !current.try_exists().unwrap() {
             missing += 1;
             continue;
@@ -942,7 +985,7 @@ fn legacy_import_continues_history() {
     assert_eq!(a["latest_only"], 1);
     assert_eq!(a["index_matches"], false);
     assert_eq!(
-        fs::read(out.join("spool/cache/testfeed/body")).unwrap(),
+        fs::read(out.join("data/feeds/testfeed/raw")).unwrap(),
         b"raw"
     );
     let mut root = Root::open(&out).unwrap();
@@ -959,8 +1002,8 @@ fn legacy_import_continues_history() {
     assert_eq!(initial.merges["derived"].included, ["testfeed"]);
     assert_eq!(ranges(&root, "derived"), vec![(1, 5)]);
     assert_eq!(ranges(&root, "testfeed_1d"), vec![(1, 8)]);
-    assert!(!out.join("state/feeds/testfeed_1d/history.csv").exists());
-    let dir = out.join("state/feeds/testfeed");
+    assert!(!out.join("data/feeds/testfeed_1d/history.csv").exists());
+    let dir = out.join("data/feeds/testfeed");
     assert_eq!(
         fs::read_to_string(dir.join("history.csv")).unwrap(),
         format!("{rows}\n")
@@ -1089,7 +1132,7 @@ fn merge_dependency_recovery_and_health() {
     for n in ["inner", "inner_1d", "combined"] {
         assert_eq!(ranges(&root, n), vec![(0x01000001, 0x01000001)])
     }
-    let path = f.0.join("state/feeds/combined/history.csv");
+    let path = f.0.join("data/feeds/combined/history.csv");
     let before = fs::read(&path).unwrap();
     recover(&mut root, &c, &mut io::sink()).unwrap();
     let report = refresh_merges(&mut root, &c, 203601, &BTreeMap::new()).unwrap();
@@ -1159,7 +1202,7 @@ fn merge_crash_recovers_once() {
     for n in ["derived", "derived_1d"] {
         assert_eq!(ranges(&root, n), vec![(0x01000001, 0x01000001)]);
         assert_eq!(
-            fs::read_to_string(f.0.join("state/feeds").join(n).join("history.csv"))
+            fs::read_to_string(f.0.join("data/feeds").join(n).join("history.csv"))
                 .unwrap()
                 .lines()
                 .count(),
@@ -1215,7 +1258,7 @@ fn central_batch_replays_both_sides_of_publication_once() {
         }
         for _ in 0..2 {
             recover(&mut root, &c, &mut io::sink()).unwrap();
-            let mut reader = sdk::reader(&root.path().join("state/central/ipv4.v4")).unwrap();
+            let mut reader = sdk::reader(&root.path().join("data/central/ipv4.v4")).unwrap();
             assert_eq!(
                 reader.info().unwrap().transaction_id,
                 if point == "batch.staged" { 3 } else { 2 },
@@ -1261,11 +1304,11 @@ fn parallel_import_preserves_ledger_only_feeds_and_fails_as_one_unit() {
     let root = Root::open(&out).unwrap();
     for i in 0..6 {
         let name = format!("family{i}");
-        let dir = out.join("state/feeds").join(&name);
+        let dir = out.join("data/feeds").join(&name);
         assert_eq!(fs::read(dir.join("history.csv")).unwrap(), history);
         assert_eq!(audit[&name]["ledgers"]["history.csv"][1], 1);
         assert!(!dir.join("apply").exists());
-        assert_eq!(dir.join("feed.json").exists(), i != 3);
+        assert_eq!(dir.join("metadata.json").exists(), i != 3);
         if i != 3 {
             assert_eq!(ranges(&root, &name), [(i, i)]);
         }
@@ -1274,7 +1317,7 @@ fn parallel_import_preserves_ledger_only_feeds_and_fails_as_one_unit() {
     let failed = tmp.0.join("failed");
     assert!(import_history(&catalog, &base, &failed).is_err());
     assert!(failed.join("import.incomplete").exists());
-    assert!(!failed.join("state/central/ipv4.v4").exists());
+    assert!(!failed.join("data/central/ipv4.v4").exists());
     assert!(Root::open(&failed).is_err());
 }
 
@@ -1303,8 +1346,8 @@ fn import_streams_raw_and_preserves_ledger_line_rules() {
         .insert(FeedName::new("dshield").unwrap(), source);
     let out = tmp.0.join("new");
     assert_eq!(import_history(&catalog, &base, &out).unwrap(), 0);
-    let dir = out.join("state/feeds/dshield");
-    assert!(fs::read(out.join("spool/cache/dshield/body")).unwrap() == raw);
+    let dir = out.join("data/feeds/dshield");
+    assert!(fs::read(out.join("data/feeds/dshield/raw")).unwrap() == raw);
     assert!(!dir.join("retention.csv").exists());
     assert_eq!(
         fs::read(dir.join("changesets.csv")).unwrap(),
@@ -1370,7 +1413,7 @@ fn completed_files_remain_inaccessible_until_import_handoff() {
     assert_eq!(status.code(), Some(86));
     let out = tmp.0.join("new");
     assert!(out.join("import.json").is_file());
-    assert!(out.join("state/central/ipv4.v4.readers").is_file());
+    assert!(out.join("data/central/ipv4.v4.readers").is_file());
     assert!(out.join("import.incomplete").is_file());
     assert!(!out.join("import.complete").exists());
     assert!(Root::open(&out).is_err());
@@ -1394,4 +1437,51 @@ fn html_preserves_previous_xml_feed_but_empty_xml_replaces_it() {
     enqueue(&root, 207200, "<feed/>");
     let state = apply(&mut root, feed(), &source, &mut io::sink()).unwrap();
     assert_eq!((state.addresses, state.removed), (0, 1));
+}
+
+#[test]
+fn passive_reader_keeps_a_revision_across_slot_reuse() {
+    use std::io::Read;
+    let f = Fixture::new();
+    let mut root = Root::open(&f.0).unwrap();
+    assert!(FeedSnapshot::open(&f.0, feed()).unwrap().is_none());
+    run(&mut root, 200000, "1.0.0.1\n");
+    let mut old = FeedSnapshot::open(&f.0, feed()).unwrap().unwrap();
+    let mut original = Vec::new();
+    File::open(f.0.join("data/feeds/testfeed/current.ipv4.v4"))
+        .unwrap()
+        .read_to_end(&mut original)
+        .unwrap();
+    run(&mut root, 200001, "1.0.0.2\n");
+    run(&mut root, 200002, "1.0.0.3\n");
+    let mut bytes = Vec::new();
+    old.current.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, original);
+    let mut raw = String::new();
+    old.raw.unwrap().read_to_string(&mut raw).unwrap();
+    assert_eq!(raw, "1.0.0.1\n");
+    let mut history = String::new();
+    old.ledgers
+        .get_mut("history.csv")
+        .unwrap()
+        .read_to_string(&mut history)
+        .unwrap();
+    assert_eq!(history.lines().count(), 2);
+    fs::write(f.0.join("import.incomplete"), []).unwrap();
+    assert!(FeedSnapshot::open(&f.0, feed()).is_err());
+}
+
+#[test]
+fn damaged_ledger_cannot_become_the_next_published_baseline() {
+    let f = Fixture::new();
+    let mut root = Root::open(&f.0).unwrap();
+    run(&mut root, 200000, "1.0.0.1\n");
+    let dir = f.0.join("data/feeds/testfeed");
+    let prior = fs::read(dir.join("metadata.json")).unwrap();
+    fs::write(dir.join("history.csv"), b"x").unwrap();
+    assert!(FeedSnapshot::open(&f.0, feed()).is_err());
+    enqueue(&root, 200001, "1.0.0.2\n");
+    let error = apply(&mut root, feed(), &config(), &mut io::sink()).unwrap_err();
+    assert!(error.to_string().contains("ledger length"), "{error}");
+    assert_eq!(prior, fs::read(dir.join("metadata.json")).unwrap());
 }

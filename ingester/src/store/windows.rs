@@ -25,8 +25,10 @@ pub(super) fn publish(
             "window parent advanced during pending publication",
         ));
     }
-    let directory = root.path().join("state/feeds").join(parent.as_str());
-    let current = sdk::check(ImmutableReader::open(directory.join("current.ipv4.v4")))?;
+    let directory = root.path().join("data/feeds").join(parent.as_str());
+    let current = sdk::check(ImmutableReader::open(
+        directory.join(parent_state.current_file()),
+    ))?;
     let mut recent = sdk::reader(&directory.join("recent_removed.ipv4.v4"))?;
     let cutoff = intent.receipt.stamp.saturating_sub((minutes * 60) as u32);
     {

@@ -13,9 +13,9 @@ fn loopback_only_latest_snapshot_and_bounded_shutdown() {
     builder.create(&path).unwrap();
     let root = Root::open(&path).unwrap();
     assert!(
-        matches!(Monitor::start(&root,"0.0.0.0:0".parse().unwrap()),Err(e) if e.kind()==io::ErrorKind::InvalidInput)
+        matches!(StatusServer::start(root.path(),"0.0.0.0:0".parse().unwrap()),Err(e) if e.kind()==io::ErrorKind::InvalidInput)
     );
-    let monitor = Monitor::start(&root, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let monitor = StatusServer::start(root.path(), "127.0.0.1:0".parse().unwrap()).unwrap();
     let addr = monitor.address();
     let request = |line: &str| {
         let mut client = TcpStream::connect(addr).unwrap();
@@ -37,6 +37,30 @@ fn loopback_only_latest_snapshot_and_bounded_shutdown() {
         assert!(response.starts_with("HTTP/1.1 200"));
         assert_eq!(response.split_once("\r\n\r\n").unwrap().1, snapshot);
         assert!(response.contains(&format!("Content-Length: {}\r\n", snapshot.len())));
+    }
+    fs::write(&file, br#"{"phase":"failed","last_known_at":17,"feeds":{"sample":{"status":"applied"},"other":{}},"merges":{}}"#).unwrap();
+    let get = |line: &str| {
+        let response = request(line);
+        assert!(response.starts_with("HTTP/1.1 200"));
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(headers.contains(&format!("Content-Length: {}\r\n", body.len())));
+        serde_json::from_str::<serde_json::Value>(body).unwrap()
+    };
+    assert_eq!(get("GET /status"), get("GET /api/v1/status"));
+    let all = get("GET /api/v1/feeds");
+    assert_eq!(all["feeds"].as_object().unwrap().len(), 2);
+    assert!(all.get("merges").is_none());
+    let one = get("GET /api/v1/feeds/sample");
+    assert_eq!(one["name"], "sample");
+    assert_eq!(one["feed"], all["feeds"]["sample"]);
+    assert_eq!(one["last_known_at"], 17);
+    assert!(one.get("feeds").is_none());
+    for line in [
+        "GET /api/v1/feeds/missing",
+        "GET /api/v1/feeds/../sample",
+        "GET /api/v1/feeds/%2f",
+    ] {
+        assert!(request(line).starts_with("HTTP/1.1 404"));
     }
     assert!(request("POST /status").starts_with("HTTP/1.1 405"));
     assert!(request("GET /status/../other").starts_with("HTTP/1.1 404"));

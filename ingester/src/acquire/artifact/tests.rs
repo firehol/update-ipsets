@@ -197,10 +197,7 @@ fn cached_artifact_storage_failure_remains_fatal() {
     let mut session = Session::default();
     session.parents.insert(
         parent,
-        Err(CachedFailure {
-            message: "local storage failed".into(),
-            fatal: true,
-        }),
+        Err(CachedFailure::Storage("local storage failed".into())),
     );
     for name in ["a", "b"] {
         assert!(session
@@ -313,7 +310,7 @@ fn artifact_storage_failure_stops_later_feed() {
     assert_eq!(summary.unavailable, 1);
     assert_eq!(summary.applied, 0);
     assert!(!root.path().join("spool/inbox/z").exists());
-    assert!(!root.path().join("state/feeds/z/feed.json").exists());
+    assert!(!root.path().join("data/feeds/z/metadata.json").exists());
     drop(root);
     fs::remove_dir_all(base).unwrap();
 }
@@ -461,9 +458,24 @@ fn fanout_rejects_modified_body_and_never_reuses_another_upstream() {
     let mut changed = Session::scheduled(&root, parent, config).unwrap();
     assert!(matches!(
         changed.raw(parent, config, || Err(Error::MissingEnvironment)),
-        Err(Error::ArtifactUnavailable(_))
+        Err(Error::MissingEnvironment)
     ));
     assert_eq!(fs::read(&raw).unwrap(), bytes);
     drop(root);
     fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn missing_environment_survives_parent_cache() {
+    let (parent, catalog) = family();
+    let mut session = Session::default();
+    for attempt in 0..2 {
+        assert!(matches!(
+            session.raw(parent, &catalog.artifacts[&parent], || {
+                assert_eq!(attempt, 0);
+                Err(Error::MissingEnvironment)
+            }),
+            Err(Error::MissingEnvironment)
+        ));
+    }
 }

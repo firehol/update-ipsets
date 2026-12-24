@@ -9,8 +9,20 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn error() -> io::Error {
-    io::Error::other("artifact systemd control unavailable or uncertain")
+#[derive(Debug)]
+struct ManagerUnavailable;
+impl std::fmt::Display for ManagerUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("artifact systemd control unavailable or uncertain")
+    }
+}
+impl std::error::Error for ManagerUnavailable {}
+pub(crate) fn manager_failure(e: &io::Error) -> bool {
+    e.get_ref()
+        .is_some_and(|inner| inner.is::<ManagerUnavailable>())
+}
+pub(super) fn error() -> io::Error {
+    io::Error::other(ManagerUnavailable)
 }
 fn command(mut command: Command) -> io::Result<String> {
     let mut child = command

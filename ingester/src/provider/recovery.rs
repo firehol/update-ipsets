@@ -18,8 +18,8 @@ use std::{
 
 pub fn recover(root: &mut Root) -> io::Result<()> {
     for subdir in [
-        "state",
-        "state/providers",
+        "data",
+        "data/providers",
         "spool/provider-inputs",
         "spool/provider-work",
         "spool/work",
@@ -32,7 +32,7 @@ pub fn recover(root: &mut Root) -> io::Result<()> {
             Ok(_) => (),
         }
     }
-    let providers = root.path().join("state/providers");
+    let providers = root.path().join("data/providers");
     if !providers.try_exists()? {
         return acquisition::recover_inputs(root);
     }
@@ -54,6 +54,8 @@ pub fn recover(root: &mut Root) -> io::Result<()> {
                 "current.pending",
                 "attempt.json",
                 "attempt.pending",
+                "schedule.json",
+                "schedule.pending",
             ],
             &["apply", "generations", "quarantine"],
         )?;
@@ -135,7 +137,7 @@ pub(super) fn require_idle(root: &Root, name: FeedName) -> io::Result<()> {
     for subdir in ["spool/provider-work", "spool/work/providers"] {
         entries(&root.path().join(subdir).join(name.as_str()), &[], &[])?;
     }
-    let dir = root.path().join("state/providers").join(name.as_str());
+    let dir = root.path().join("data/providers").join(name.as_str());
     if dir.join("current.pending").try_exists()? {
         return Err(io::Error::other("provider selection without intent"));
     }
@@ -162,7 +164,7 @@ fn clear_workspace(root: &Root, name: FeedName) -> io::Result<()> {
 fn cleanup(root: &Root, name: FeedName, marker: &str) -> io::Result<()> {
     let apply = root
         .path()
-        .join("state/providers")
+        .join("data/providers")
         .join(name.as_str())
         .join("apply");
     entries(&apply, JOURNAL, &[])?;
@@ -177,7 +179,7 @@ fn cleanup(root: &Root, name: FeedName, marker: &str) -> io::Result<()> {
 pub(super) fn finish(root: &Root, name: FeedName) -> io::Result<()> {
     let apply = root
         .path()
-        .join("state/providers")
+        .join("data/providers")
         .join(name.as_str())
         .join("apply");
     if !apply.join("done.json").try_exists()? {
@@ -221,7 +223,7 @@ pub(super) fn check_settlement(root: &Root, name: FeedName, m: &Manifest) -> io:
     }
     let archive = root
         .path()
-        .join("state/providers")
+        .join("data/providers")
         .join(name.as_str())
         .join("quarantine")
         .join(quarantine_key(m)?);
@@ -259,7 +261,7 @@ pub(super) fn reject(
             "cannot reject selected provider generation",
         ));
     }
-    let dir = root.path().join("state/providers").join(name.as_str());
+    let dir = root.path().join("data/providers").join(name.as_str());
     let apply = dir.join("apply");
     if apply.join("intent.json").try_exists()?
         && files::read_json::<Intent>(&apply.join("intent.json"))? != *intent

@@ -57,10 +57,10 @@ is locked across recovery, download and application. Each ingest first replays
 accepted updates and rebuilds pending windows. A clock deferral prints the
 Unix second after which to retry; existing state is preserved.
 
-State lives under `state/feeds/<name>/` and `state/central/`. All IP data uses
+State lives under `data/feeds/<name>/` and `data/central/`. All IP data uses
 SDK v4 databases; CSV files contain numeric history, change and retention
 rows. `spool/inbox/` holds accepted bodies until application completes, and
-`spool/cache/` retains the latest accepted raw body. Keep the whole root when
+`data/feeds/<name>/` keeps the latest accepted raw body. Keep the whole root when
 recovering; do not edit journals or databases by hand. The offline import command
 below requires a separate destination. There is no public serving integration.
 
@@ -112,12 +112,12 @@ own timeout; total pass duration scales with the number of configured sources.
 A successful pass does not imply deployment approval.
 
 Direct registry dependency pins were checked against crates.io latest stable
-releases on 2026-12-15. The ingester and SDK both pin flate2 1.1.11.
+releases on 2026-12-22. The ingester and SDK both pin flate2 1.1.11.
 Rebuild the matching SDK worker after changing the SDK manifest. The SDK
 retains its Rust 1.74 minimum and its separate sha2 major version.
 
 Malformed documents, archives and input-size violations detected before publication
-are quarantined under `state/feeds/<name>/quarantine/<key>/`. Each unique body and
+are quarantined under `data/feeds/<name>/quarantine/<key>/`. Each unique body and
 processor/policy combination retains its raw `body` and exact original intent in
 `record.json`. Existing committed data and history stay unchanged. Repeated rejected
 bodies do not create additional copies; changed bodies or processor arguments can
@@ -167,13 +167,13 @@ Each component declares its URL, format and address family. IPIP currently suppl
 only IPv4. MaxMind URLs require `MAXMIND_LICENSE_KEY` in the environment. Keep
 credentials out of catalog files and command arguments.
 
-A refresh needs all configured components. One `state/providers/<name>/current.json`
+A refresh needs all configured components. One `data/providers/<name>/current.json`
 selects the complete generation. The Rust `provider::open` helper reads this
 selection once and opens the matching family files and embedded dictionaries.
 Provider mappings do not enter threat sets. CAIDA uses the most specific prefix.
 Sparse TAR entries are unsupported.
 
-Inspect `state/providers/<name>/attempt.json` for the latest status and Unix time.
+Inspect `data/providers/<name>/attempt.json` for the latest status and Unix time.
 The selected generation, when present, includes IPv4 and IPv6 availability and
 `age_seconds` measured at that attempt. For current age subtract its stamp from
 the current Unix time. A failed refresh leaves the previous selection available.
@@ -205,6 +205,36 @@ The bind option defaults to the address shown. Only loopback addresses are
 accepted. Read `run/status.json` for the assigned address, then request
 `GET /status` there. Both expose the same snapshot. Anyone able to reach
 that loopback socket can see the feed names and scheduling information.
+The independent API also accepts these read-only requests.
+
+| GET path | Result |
+| --- | --- |
+| `/api/v1/status` or `/status` | Complete snapshot, including merge results |
+| `/api/v1/feeds` | Global status and the feed map, without merges |
+| `/api/v1/feeds/<name>` | Global status plus `name` and one `feed` row |
+
+Read `phase` and check `updated_at` before using a row. A reachable API
+can still serve an old file after an abrupt writer exit. During recovery
+and on failure, `last_known_at` dates retained rows in Unix seconds.
+A retained running row describes the previous observation. Only `active`
+lists current jobs. Repeated failed starts preserve the original date.
+A missing snapshot returns 503. Unknown or invalid feed names return 404.
+
+For a failed attempt inspect `error.code` and, for HTTP errors,
+`error.status`. For example, `unexpected_html` means a structured source
+returned a web page. `missing_environment` means a required setting was
+absent. A top-level `failure` identifies writer problems such as
+`artifact_manager_unavailable`. Check the unit's runtime directory mount
+and the user manager before retrying. Leave the transfer journal intact.
+
+`timings` reports measured microseconds. `attempt_us` includes queueing
+after admission. `acquisition_us`, `processing_us`, `batch_publish_us`
+and `windows_us` appear only for measured stages. Each member of a batch
+reports the same publication duration. Shared download jobs start together
+and the first fetch includes the parent transfer. Provider jobs currently
+report total attempt time only. Avoid adding overlapping measurements or
+interpreting absent values as zero.
+
 JSON events go to stderr. Logging is best effort, with a bounded queue and
 a `dropped_logs` counter. Check the process exit status as well. A failure
 before obtaining the lock cannot update the previous owner's status.
@@ -235,7 +265,7 @@ before obtaining the lock cannot update the previous owner's status.
 A group can download up to four ordinary feeds concurrently. Each completed
 download can be applied while peers are waiting. Providers and artifact
 families run separately. A slow group can delay the next group. Schedules
-live under `state/schedule/`. Leave these records, the request bindings in
+live in `schedule.json` under each feed, provider or shared artifact parent. Leave these records, the request bindings in
 `spool/validators/` and unfinished artifact fan-out markers intact.
 
 Only a matching applied request may authorize an HTTP 304. Custom conditional
@@ -445,3 +475,55 @@ ordinary jobs including at most one failed retry. It never advances the
 clock. Pass `--ignored --exact --nocapture` with the full test name and
 check that one test ran. HTTP status and acquisition diagnostics appear in
 the private test log. A full HTTP 200 can still be an unchanged result.
+
+## Published feed snapshots and separate services
+
+Run the same executable in two systemd units. The ingester command is
+`daemon --config <catalog> --root <root> --status-bind off`. The API command is
+`api --root <root> --bind 127.0.0.1:18889`. Only the writer acquires
+`run/ingester.lock` or recovers pending work. The API serves the most recent
+`run/status.json` at `GET /status` and returns 503 before the first snapshot.
+Check `updated_at` and the writer unit independently. A stopped writer can
+leave a readable snapshot. With the embedded listener off, the writer omits
+`address`. Standalone CLI use still supports the embedded loopback listener.
+
+Use `FeedSnapshot::open` for coordinated file reads. Under `data/feeds/<name>/`,
+`metadata.json` selects `current.ipv4.v4` and `raw` when `alternate` is false,
+or `alternate.ipv4.v4` and `raw.alternate` otherwise. Only read raw when
+`raw_available` is true. Keep raw and metadata private. The reader opens the
+selected files, limits CSV reads to `ledger_bytes` and rechecks the descriptor.
+It retries if publication raced those opens. A directory with only scheduling
+or historical files has no published snapshot. An incomplete import is refused.
+
+The writer prepares the inactive files, syncs them and the ledger updates,
+then atomically renames the descriptor. Cleanup retires the previous names.
+Open file handles remain readable through later updates. Each live SDK
+database (first seen, recent removals and central membership) has its own
+snapshot boundary. Cross-database joins need matching identities. Provider
+generations retain their existing manifest protocol.
+
+Import into a new private root from a frozen lab copy. Preserve the source
+and the entire previous tree. Verify the import report, normalized histories,
+cohorts, membership and recovery before activating readers. Never run a
+mirror refresh against the active root or reuse an older layout in place.
+
+The unit templates in `systemd/` expect the release binary installed as
+`bin/update-ipsets`, its sibling `bin/iprange-v4-worker`, a root-owned
+`etc/config/` and a private root-readable `etc/ingester.env`. Set
+`XDG_RUNTIME_DIR=/run/user/<uid>` and
+`DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus` in that file
+using the actual service account's numeric UID. Ensure its user manager
+starts at boot and is reachable before testing artifact transfers. Provide
+only the required catalog variables to the ingester. Never give the API
+the environment file. Both units require a completed import and run
+independently. The API has a read-only filesystem view of the installation.
+Keep the root and executable directories owned by the installer and grant
+the writer access to `data/`, `run/`, `spool/` and `tmp/` only.
+
+Render the ingester unit with
+`sed "s/SERVICE_UID/$(id -u update-ipsets)/g" systemd/update-ipsets-ingester.service`
+after verifying the account exists. Check the rendered unit before installation.
+The writer needs its user manager for shared transfers and recovery.
+Keep `ProtectHome=tmpfs` and the read-only bind of that account's runtime
+directory together. A host-side manager query alone cannot verify access
+inside the unit. The API needs neither the runtime mount nor the environment.

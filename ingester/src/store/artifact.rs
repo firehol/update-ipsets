@@ -24,7 +24,7 @@ pub(crate) fn accept(
     fetcher: &Fetcher,
     scheduled: bool,
 ) -> std::result::Result<Outcome, crate::acquire::Error> {
-    let state = layout::directory(root.path(), "state")?;
+    let state = layout::directory(root.path(), "data")?;
     let artifacts = layout::directory(&state, "artifacts")?;
     let parent_dir = layout::directory(&artifacts, parent.as_str())?;
     let work = layout::directory(&parent_dir, "work")?;
@@ -249,7 +249,7 @@ mod tests {
             )
             .unwrap();
             let reader =
-                ImmutableReader::open(root.path().join("state/artifacts/parent/work/result.v4"))
+                ImmutableReader::open(root.path().join("data/artifacts/parent/work/result.v4"))
                     .unwrap();
             let mut source = reader.named_feed_source_v4("child").unwrap();
             let mut actual = Vec::new();

@@ -4,12 +4,27 @@ use std::{env, ffi::OsString, io, path::Path, process::ExitCode};
 use update_ipsets_ingester::{
     acquire, catalog, fetch::Outcome, layout::Root, log, provider, store,
 };
-const USAGE: &str = "Usage: update-ipsets-ingester import-history --config <directory> --root <new-directory> --from <private-copy>\n       update-ipsets-ingester check-catalog --config <directory>\n       update-ipsets-ingester catalog-pass --config <directory> --root <directory>\n       update-ipsets-ingester ingest-once --config <directory> --root <directory> --feed <name>\n       update-ipsets-ingester recover --config <directory> --root <directory>\n       update-ipsets-ingester daemon --config <directory> --root <directory> [--status-bind <loopback:port>]";
+const USAGE: &str = "Usage: update-ipsets-ingester import-history --config <directory> --root <new-directory> --from <private-copy>\n       update-ipsets-ingester check-catalog --config <directory>\n       update-ipsets-ingester catalog-pass --config <directory> --root <directory>\n       update-ipsets-ingester ingest-once --config <directory> --root <directory> --feed <name>\n       update-ipsets-ingester recover --config <directory> --root <directory>\n       update-ipsets-ingester daemon --config <directory> --root <directory> [--status-bind <loopback:port|off>]\n       update-ipsets-ingester api --root <directory> --bind <loopback:port>";
 fn main() -> ExitCode {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
     if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
         log::line(&mut io::stdout().lock(), format_args!("{USAGE}"));
         return ExitCode::SUCCESS;
+    }
+    if args.first().is_some_and(|a| a == "api") {
+        if args.len() != 5 || args[1] != "--root" || args[3] != "--bind" || args[2].is_empty() {
+            return ExitCode::from(2);
+        }
+        return match api(&args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                log::line(
+                    &mut io::stderr().lock(),
+                    format_args!("API startup failed: {error}"),
+                );
+                ExitCode::FAILURE
+            }
+        };
     }
     if args.first().is_some_and(|a| a == "daemon") {
         if !matches!(args.len(), 5 | 7)
@@ -153,26 +168,56 @@ fn run(args: &[OsString]) -> Result<String, Box<dyn std::error::Error>> {
     }
 }
 
-fn daemon(args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
+fn shutdown_flag() -> io::Result<std::sync::Arc<std::sync::atomic::AtomicBool>> {
     use signal_hook::{
         consts::{SIGINT, SIGTERM},
         flag,
     };
     use std::sync::{atomic::AtomicBool, Arc};
-    let bind: std::net::SocketAddr = match args.get(6) {
-        Some(addr) => addr.to_str().ok_or("invalid address")?.parse()?,
-        None => "127.0.0.1:0".parse()?,
-    };
-    if !bind.ip().is_loopback() {
-        return Err("loopback required".into());
-    }
     let stop = Arc::new(AtomicBool::new(false));
     for signal in [SIGINT, SIGTERM] {
         flag::register(signal, stop.clone())?;
     }
-    let catalog = catalog::load(Path::new(&args[2]))?;
-    store::validate_namespace(&catalog)?;
+    Ok(stop)
+}
+
+fn api(args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
+    let bind = args[4].to_str().ok_or("invalid address")?.parse()?;
+    let stop = shutdown_flag()?;
+    let server = update_ipsets_ingester::daemon::StatusServer::start(Path::new(&args[2]), bind)?;
+    log::line(
+        &mut io::stdout().lock(),
+        format_args!("{}", server.address()),
+    );
+    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    Ok(())
+}
+
+fn daemon(args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
+    let bind: Option<std::net::SocketAddr> = match args.get(6) {
+        Some(addr) if addr == "off" => None,
+        Some(addr) => Some(addr.to_str().ok_or("invalid address")?.parse()?),
+        None => Some("127.0.0.1:0".parse()?),
+    };
+    if bind.is_some_and(|addr| !addr.ip().is_loopback()) {
+        return Err("loopback required".into());
+    }
+    let stop = shutdown_flag()?;
     let mut root = Root::open(Path::new(&args[4]))?;
+    let catalog = (|| -> Result<_, Box<dyn std::error::Error>> {
+        let catalog = catalog::load(Path::new(&args[2]))?;
+        store::validate_namespace(&catalog)?;
+        Ok(catalog)
+    })();
+    let catalog = match catalog {
+        Ok(catalog) => catalog,
+        Err(error) => {
+            update_ipsets_ingester::daemon::configuration_failed(&root)?;
+            return Err(error);
+        }
+    };
     update_ipsets_ingester::daemon::run(&mut root, &catalog, bind, stop)?;
     Ok(())
 }

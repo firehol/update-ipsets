@@ -106,14 +106,14 @@ pub(super) fn history(
     if state.parent.is_none() && !state.history.is_empty() {
         direct(&p.recent, sdk::tag(b"removed_at"), recent, bytes)?
     }
-    private_json(&p.dir.join("feed.json"), state)
+    private_json(&p.dir.join("metadata.json"), state)
 }
 
 pub(super) fn central(root: &Root, report: &report::Index, total: usize) -> io::Result<()> {
     if total == 0 {
         return Ok(());
     }
-    let path = root.path().join("state/central/ipv4.v4");
+    let path = root.path().join("data/central/ipv4.v4");
     let mut ids = BTreeMap::new();
     let mut readers = Vec::new();
     for name in report.keys() {
@@ -122,9 +122,9 @@ pub(super) fn central(root: &Root, report: &report::Index, total: usize) -> io::
             ids.insert(name, Identity::from_state(feed, &state));
             readers.push(sdk::check(ImmutableReader::open(
                 root.path()
-                    .join("state/feeds")
+                    .join("data/feeds")
                     .join(feed.as_str())
-                    .join("current.ipv4.v4"),
+                    .join(state.current_file()),
             ))?);
         }
     }

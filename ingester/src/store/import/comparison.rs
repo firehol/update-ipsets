@@ -3,9 +3,9 @@ use super::*;
 use serde_json::{json, Value};
 
 fn current(dir: &Path, name: &str) -> io::Result<Vec<Span>> {
-    let reader = sdk::check(ImmutableReader::open(
-        dir.join(name).join("current.ipv4.v4"),
-    ))?;
+    let reader = sdk::check(ImmutableReader::open(dir.join(name).join(
+        files::read_json::<FeedState>(&dir.join(name).join("metadata.json"))?.current_file(),
+    )))?;
     let mut source = sdk::check(reader.named_feed_source_v4(name))?;
     let mut out = vec![];
     while let Some(batch) = sdk::check(source.next_batch())? {
@@ -71,7 +71,7 @@ fn check_history(
     event: &mut Value,
 ) -> io::Result<()> {
     let t = state.receipt.stamp;
-    let prior = if old.join("feed.json").try_exists()? {
+    let prior = if old.join("metadata.json").try_exists()? {
         dates(old, "first_seen.ipv4.v4")?
     } else {
         vec![]
@@ -201,15 +201,18 @@ fn verify_replay() -> io::Result<()> {
     let prior = PathBuf::from(std::env::var_os("INGESTER_PREVIOUS_GO").expect("old reference"))
         .canonicalize()?;
     let go = base.join("go");
-    let before = base.join("before/state/feeds");
-    let after = base.join("rust/state/feeds");
+    let before = base.join("before/data/feeds");
+    let after = base.join("rust/data/feeds");
     let report: Value = files::read_json(&base.join("merges.json"))?;
     let mut out = File::create_new(base.join("comparison.jsonl"))?;
     for entry in fs::read_dir(&before)? {
         let entry = entry?;
-        if entry.path().join("feed.json").try_exists()? {
+        if entry.path().join("metadata.json").try_exists()? {
             assert!(
-                after.join(entry.file_name()).join("feed.json").is_file(),
+                after
+                    .join(entry.file_name())
+                    .join("metadata.json")
+                    .is_file(),
                 "lost {:?}",
                 entry.path()
             );
@@ -217,12 +220,12 @@ fn verify_replay() -> io::Result<()> {
     }
     for entry in fs::read_dir(&after)? {
         let new = entry?.path();
-        if !new.join("feed.json").try_exists()? {
+        if !new.join("metadata.json").try_exists()? {
             continue;
         }
         let name = new.file_name().unwrap().to_str().unwrap();
         let old = before.join(name);
-        let state: FeedState = files::read_json(&new.join("feed.json"))?;
+        let state: FeedState = files::read_json(&new.join("metadata.json"))?;
         let merge = &report["merges"][name];
         let kind = if state.parent.is_some() {
             "window"
@@ -231,8 +234,8 @@ fn verify_replay() -> io::Result<()> {
         } else {
             "source"
         };
-        let updated = !old.join("feed.json").try_exists()?
-            || files::read_json::<FeedState>(&old.join("feed.json"))?.observations
+        let updated = !old.join("metadata.json").try_exists()?
+            || files::read_json::<FeedState>(&old.join("metadata.json"))?.observations
                 != state.observations;
         let mut event = json!({"name":name,"kind":kind,"updated":updated});
         let members = current(&after, name)?;
@@ -241,7 +244,7 @@ fn verify_replay() -> io::Result<()> {
             if state.parent.is_none() {
                 for minutes in &state.history {
                     let child = after.join(format!("{name}_{}d", minutes / 1440));
-                    let window: FeedState = files::read_json(&child.join("feed.json"))?;
+                    let window: FeedState = files::read_json(&child.join("metadata.json"))?;
                     assert_eq!(window.parent.as_deref(), Some(name));
                     assert_eq!(
                         window.receipt,
@@ -276,7 +279,7 @@ fn verify_replay() -> io::Result<()> {
             if previous.join("latest").try_exists()? {
                 let initial = binary(&fs::read(previous.join("latest"))?, 1)?.0;
                 event["go_delta"] = json!(delta(&initial, &latest));
-                if old.join("feed.json").try_exists()? {
+                if old.join("metadata.json").try_exists()? {
                     event["baseline_difference"] =
                         coverage_difference(&initial, &current(&before, name)?).into();
                 }

@@ -77,7 +77,7 @@ filesystems/platforms return an I/O error rather than claiming durability.
   after rename returns PublicationUncertain and leaves the complete inbox
   available for recovery; callers must not treat it as a fresh download failure.
 
-The runtime loads the previous receipt from `feed.json`. `ingest-once`
+The runtime loads the previous receipt from `metadata.json`. `ingest-once`
 recovers accepted work before downloading; `recover` performs replay without
 new downloads. Clock deferral returns status 1 with the retry timestamp.
 
@@ -90,14 +90,14 @@ invalid lines are skipped, with ten detailed diagnostics per update. DNS uses
 five workers and drains batches of 256 requests; libc resolution has no hard
 cancellation deadline. Native IPv6 is dropped and counted, mapped IPv4 retained.
 
-Each feed has immutable `current.ipv4.v4`, live `first_seen.ipv4.v4`, numeric
-history/changesets/retention CSVs, and `feed.json`. Parents with whole-day
+Each published feed has an immutable membership file, live `first_seen.ipv4.v4`, numeric
+history/changesets/retention CSVs, and `metadata.json`. Parents with whole-day
 windows also retain `recent_removed.ipv4.v4`, trimmed to the largest window.
 A window is the current parent plus removals strictly newer than its cutoff,
 measured from the parent's accepted stamp. Derived feeds have ordinary feed
 state and first-seen history. Catalog source/merge identities cannot collide
 with generated window names; ordinary application cannot replace derived state.
-The central membership database is `state/central/ipv4.v4`.
+The central membership database is `data/central/ipv4.v4`.
 Offline import publishes one union of the verified current sets, preserving
 feed names including empty sets. It opens one immutable reader per imported
 feed during this step, then closes the inputs and initializes the live database.
@@ -122,7 +122,7 @@ existing suffixes, resumes partial appends, and never duplicates completed rows.
 Matching SDK metadata is recommitted to establish confirmed durability before
 skipping already-applied mutations. Creation records distinguish interrupted
 initial creation from a missing established database, which fails closed.
-Accepted bodies are cached only after state application and removed from the
+Accepted bodies are selected with the feed descriptor and removed from the
 inbox after a durable completion marker. Interrupted cleanup is repeatable.
 
 SDK operations have 64 MiB heap budgets, 262144-page output/private/growth
@@ -219,7 +219,7 @@ and selected parts are normalized by the SDK; their exclusions are subtracted by
 SDK membership algebra. Intermediate sets retain singleton zero and full space.
 The final child streams through the existing accepted-body limit and durable inbox,
 then normal application applies policy20A. Work databases are reusable derived state
-under `state/artifacts/<parent>/work`, with SDK publication recovery before reuse.
+under `data/artifacts/<parent>/work`, with SDK publication recovery before reuse.
 
 `catalog-pass` traverses each configured source sequentially under the retained root
 lock, following recovery. It reports one outcome per source and aggregate totals.
@@ -295,7 +295,7 @@ direct values index exact ASN/organization pairs. Geographic membership feed nam
 encode dictionary indices and allow overlapping labels. The ordinary feed policy
 that removes zero and full-space coverage does not apply here.
 
-Under state/providers/<name>/, current.json selects one immutable generation
+Under data/providers/<name>/, current.json selects one immutable generation
 and attempt.json reports the latest attempt and selected age at that time.
 Component changes and acquisition settings participate in generation identity.
 Replay validates the accepted receipts, both supplied destinations and the
@@ -314,7 +314,7 @@ all application work. A provider or artifact family runs alone. Failures of
 upstreams and rejected inputs settle independently. Uncertain local writes
 halt further dispatch. SIGINT and SIGTERM drain admitted work.
 
-- `state/schedule/{feeds,artifacts}/<name>.json` records the configuration digest,
+- `data/{feeds,providers,artifacts}/<name>/schedule.json` records the configuration digest,
   selected stamps, attempt, outcome, last success, failure count and next deadline.
   Persist running state before acquisition. Recover inboxes first. Reconcile
   advanced selections with the request before settling interrupted ordinary work.
@@ -374,8 +374,7 @@ prior digest state and hash the normalized bytes separately from then on.
 Each active feed can use one scoped helper to finish its three ledgers
 and raw copy while the family worker builds the databases. Transfer the
 original file handles through a queue holding at most four files. Sync
-each file and read it back to verify its length and digest. Sync the raw
-cache directory after verifying the raw copy. Close the queue and join
+each file and read it back to verify its length and digest. Close the queue and join
 the helper before syncing the feed directory, including ledger-only feeds.
 A failed sync, failed check or helper panic prevents publication.
 Use inclusive 32-bit endpoints for stored import spans. Widen to 64 bits
@@ -391,7 +390,7 @@ databases. Never resume a partial tree. Online creation retains its
 provisional marker and recovery protocol.
 
 Sync each completed file on its original handle and verify stored ranges
-and metadata. Workers sync feed and raw cache directories, including
+and metadata. Workers sync feed directories, including
 ledger-only feeds. Serialize completed family audits to an unlinked scratch
 file. Keep each feed's name, offset, length and digest. Verify these entries
 while assembling and syncing the sorted report before the central build.
@@ -472,7 +471,7 @@ after durable publication. No separate maintenance commit is required.
 A larger batch can wait for slower peers. The daemon checks shutdown before
 each wave of at most four downloads and publishes the prepared remainder on
 shutdown. The durable batch begins when the complete identity list is saved
-in `state/central/batch.json`. Earlier staged inputs have only individual
+in `data/central/batch.json`. Earlier staged inputs have only individual
 intents and recover independently. Once the list is durable, recovery requires
 all central identities at their predecessors or all at the targets. Confirm
 publication before removing the list, finalizing feeds or starting windows.
@@ -526,3 +525,64 @@ weekly deadline. Jobs with no proven result remain eligible for replay.
 Generic extractors and
 processors designed for HTML still accept web pages. Neither a large
 decrease nor a valid empty result establishes a format mismatch.
+
+## Published feed snapshots and separate services
+
+Run the same executable in two systemd units. The ingester command is
+`daemon --config <catalog> --root <root> --status-bind off`. The API command is
+`api --root <root> --bind 127.0.0.1:18889`. Only the writer acquires
+`run/ingester.lock` or recovers pending work. The API serves the most recent
+`run/status.json` at `GET /status` and returns 503 before the first snapshot.
+Check `updated_at` and the writer unit independently. A stopped writer can
+leave a readable snapshot. With the embedded listener off, the writer omits
+`address`. Standalone CLI use still supports the embedded loopback listener.
+
+Use `FeedSnapshot::open` for coordinated file reads. Under `data/feeds/<name>/`,
+`metadata.json` selects `current.ipv4.v4` and `raw` when `alternate` is false,
+or `alternate.ipv4.v4` and `raw.alternate` otherwise. Only read raw when
+`raw_available` is true. Keep raw and metadata private. The reader opens the
+selected files, limits CSV reads to `ledger_bytes` and rechecks the descriptor.
+It retries if publication raced those opens. A directory with only scheduling
+or historical files has no published snapshot. An incomplete import is refused.
+
+The writer prepares the inactive files, syncs them and the ledger updates,
+then atomically renames the descriptor. Cleanup retires the previous names.
+Open file handles remain readable through later updates. Each live SDK
+database (first seen, recent removals and central membership) has its own
+snapshot boundary. Cross-database joins need matching identities. Provider
+generations retain their existing manifest protocol.
+
+Import into a new private root from a frozen lab copy. Preserve the source
+and the entire previous tree. Verify the import report, normalized histories,
+cohorts, membership and recovery before activating readers. Never run a
+mirror refresh against the active root or reuse an older layout in place.
+
+## Monitoring contract (decision 71A)
+
+Serve GET /api/v1/status as an alias of /status on loopback. GET /api/v1/feeds
+retains global status and removes merges. GET /api/v1/feeds/<name> replaces
+the map with name and feed. Use a single opened generation per response.
+Return 503 without a snapshot and 404 for invalid or unknown names.
+Status reads never acquire the writer lock or trigger recovery.
+
+Use fixed error codes and numeric HTTP status where available. Never publish
+raw messages, request values or rejected input. Keep optional row error and
+timings in schedule records and accept old records without them. Reset
+diagnostics on admission. Clear failures on success. Use monotonic microseconds
+for attempt, acquisition, processing, batch publication and window refresh.
+Batch publication is shared. Provider attempts have only a total. Omit
+unmeasured durations, including work interrupted before settlement.
+
+The exclusive writer retains previous feed rows during recovery. Use
+last_known_at to preserve their original observation across repeated failures,
+clear active jobs on failure and replace all rows on successful initialization.
+A catalog failure after locking publishes invalid_configuration. Failures before
+locking cannot replace another writer's snapshot. Always check heartbeat age.
+
+Render the ingester unit with
+`sed "s/SERVICE_UID/$(id -u update-ipsets)/g" systemd/update-ipsets-ingester.service`
+after verifying the account exists. Check the rendered unit before installation.
+The writer needs its user manager for shared transfers and recovery.
+Keep `ProtectHome=tmpfs` and the read-only bind of that account's runtime
+directory together. A host-side manager query alone cannot verify access
+inside the unit. The API needs neither the runtime mount nor the environment.

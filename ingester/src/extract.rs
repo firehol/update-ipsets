@@ -8,6 +8,7 @@ mod regexp;
 use crate::catalog::ProcessorStep;
 use flate2::read::MultiGzDecoder;
 use std::io::{self, BufRead, BufReader, Cursor, Read};
+pub(crate) const UNEXPECTED_HTML: &str = "unexpected HTML document in structured feed";
 pub const STAGE_LIMIT: u64 = 500 * 1024 * 1024;
 pub const MATERIALIZE_LIMIT: usize = 64 * 1024 * 1024;
 
@@ -56,7 +57,7 @@ impl Header {
                 .unwrap_or_default();
             if matches!(self, Self::Doctype) {
                 if token.eq_ignore_ascii_case(b"html") {
-                    return Err(invalid_body("unexpected HTML document in structured feed"));
+                    return Err(invalid_body(UNEXPECTED_HTML));
                 }
             } else if body.starts_with(b"<?xml") {
                 *self = Self::Until(b"?>");
@@ -71,7 +72,7 @@ impl Header {
                 body = &body[token.len()..];
                 continue;
             } else if token.eq_ignore_ascii_case(b"<html") {
-                return Err(invalid_body("unexpected HTML document in structured feed"));
+                return Err(invalid_body(UNEXPECTED_HTML));
             }
             *self = Self::Done;
             return Ok(());

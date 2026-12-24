@@ -3,7 +3,9 @@ use super::*;
 use sha2::{Digest, Sha256};
 
 #[derive(Debug)]
-struct Rejected;
+struct Rejected {
+    html: bool,
+}
 impl std::fmt::Display for Rejected {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("input rejected; body and intent retained in quarantine")
@@ -13,8 +15,19 @@ impl std::error::Error for Rejected {}
 pub fn is_rejected(error: &io::Error) -> bool {
     error.get_ref().is_some_and(|inner| inner.is::<Rejected>())
 }
-pub(super) fn reported() -> io::Error {
-    io::Error::other(Rejected)
+pub(crate) fn rejected_html(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<Rejected>())
+        .is_some_and(|e| e.html)
+}
+pub(super) fn is_html(reason: &str) -> bool {
+    reason == crate::extract::UNEXPECTED_HTML
+}
+pub(super) fn reported(reason: &str) -> io::Error {
+    io::Error::other(Rejected {
+        html: is_html(reason),
+    })
 }
 fn key(intent: &Intent) -> io::Result<String> {
     let bytes = serde_json::to_vec(&(
@@ -79,9 +92,9 @@ pub(super) fn begin(paths: &Paths, intent: &Intent, reason: &str) -> io::Result<
     checkpoint("reject.reason");
     files::json(&paths.apply.join("rejected.json"), intent)?;
     checkpoint("reject.marker");
-    finish(paths)
+    finish(paths).map(drop)
 }
-pub(super) fn finish(paths: &Paths) -> io::Result<()> {
+pub(super) fn finish(paths: &Paths) -> io::Result<String> {
     let intent: Intent = files::read_json(&paths.apply.join("rejected.json"))?;
     validate_intent(paths, &intent)?;
     let active_intent = paths.apply.join("intent.json");
@@ -126,7 +139,12 @@ pub(super) fn finish(paths: &Paths) -> io::Result<()> {
     }
     let quarantine = files::dir(&paths.dir, "quarantine")?;
     let archive = files::dir(&quarantine, &key(&intent)?)?;
-    let reason = read_reason(&paths.apply.join("reason.json"))?;
+    let reason_path = paths.apply.join("reason.json");
+    let reason = if reason_path.try_exists()? {
+        read_reason(&reason_path)?
+    } else {
+        read_reason(&archive.join("reason.json"))?
+    };
     if !archive_matches(paths, &intent, &archive)? {
         if !has_intent {
             return Err(io::Error::other(
@@ -188,5 +206,6 @@ pub(super) fn finish(paths: &Paths) -> io::Result<()> {
     files::remove(&paths.apply.join("rejected.json"))?;
     checkpoint("reject.done");
     fs::remove_dir(&paths.apply)?;
-    crate::layout::sync_dir(&paths.dir)
+    crate::layout::sync_dir(&paths.dir)?;
+    Ok(reason)
 }

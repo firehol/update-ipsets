@@ -389,10 +389,7 @@ fn timeout_does_not_accept_body() {
         || Ok(200),
         |_| Ok(()),
     );
-    assert!(matches!(
-        result,
-        Err(Error::Transport) | Err(Error::Timeout)
-    ));
+    assert!(matches!(result, Err(Error::Timeout)));
     assert!(!f.0.join("spool/inbox/test_feed").exists());
 }
 

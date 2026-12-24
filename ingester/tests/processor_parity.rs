@@ -492,11 +492,12 @@ fn compare_cached(final_sets: bool, live: Option<(std::path::PathBuf, serde_json
     let mut missing = 0;
     let mut failures = Vec::new();
     for (feed, source) in catalog.sources {
+        let published = update_ipsets_ingester::store::state(&root, feed).unwrap();
         let body = root
             .path()
-            .join("spool/cache")
+            .join("data/feeds")
             .join(feed.as_str())
-            .join("body");
+            .join(published.as_ref().map_or("raw", |m| m.raw_file()));
         if let Some((_, status)) = &live {
             let row = &status["feeds"][feed.as_str()];
             if !matches!(row["status"].as_str(), Some("applied" | "unchanged")) {
@@ -533,11 +534,11 @@ fn compare_cached(final_sets: bool, live: Option<(std::path::PathBuf, serde_json
         let actual = Pipeline::new(&source.processor).and_then(|pipeline| {
             if final_sets {
                 use iprange_livedb::{ImmutableReader, RangeSource};
-                let current = root
-                    .path()
-                    .join("state/feeds")
-                    .join(feed.as_str())
-                    .join("current.ipv4.v4");
+                let current = root.path().join("data/feeds").join(feed.as_str()).join(
+                    published
+                        .as_ref()
+                        .map_or("current.ipv4.v4", |m| m.current_file()),
+                );
                 let reader = ImmutableReader::open(&current).map_err(std::io::Error::other)?;
                 let mut source = reader
                     .named_feed_source_v4(feed.as_str())

@@ -63,16 +63,22 @@ pub(super) fn first_seen(
     }
     sdk::close(&mut removed_writer)?;
     let counts: Counts = files::read_json(&paths.apply.join("parse.json"))?;
-    let prior = paths.dir.join("feed.json");
+    let prior = paths.dir.join("metadata.json");
     let observations = if prior.try_exists()? {
-        files::read_json::<FeedState>(&prior)?
-            .observations
-            .max(1)
-            .saturating_add(1)
+        let previous = files::read_json::<FeedState>(&prior)?;
+        if previous.ledger_bytes != snapshot::lengths(&paths.dir)? {
+            return Err(io::Error::other(
+                "ledger length differs from published metadata",
+            ));
+        }
+        previous.observations.max(1).saturating_add(1)
     } else {
         1
     };
-    let state = FeedState {
+    let mut state = FeedState {
+        alternate: paths.alternate,
+        raw_available: intent.parent.is_none() && !intent.derived,
+        ledger_bytes: BTreeMap::new(),
         observations,
         receipt: intent.receipt.clone(),
         counts,
@@ -128,6 +134,13 @@ pub(super) fn first_seen(
             header,
             &paths.apply.join(rows),
         )?);
+    }
+    for append in &appends {
+        let end = append
+            .offset
+            .checked_add(append.length)
+            .ok_or_else(|| io::Error::other("ledger length overflow"))?;
+        state.ledger_bytes.insert(append.name.clone(), end);
     }
     let journal = Journal {
         id: intent.id.clone(),
@@ -237,7 +250,7 @@ pub(super) fn central(entries: &[(&Paths, &Journal)]) -> io::Result<()> {
             published += 1;
             continue;
         }
-        let prior = paths.dir.join("feed.json");
+        let prior = paths.dir.join("metadata.json");
         let previous = if prior.try_exists()? {
             Some(Identity::from_state(paths.feed, &files::read_json(&prior)?))
         } else {

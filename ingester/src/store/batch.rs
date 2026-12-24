@@ -11,7 +11,7 @@ struct Prepared {
 pub(crate) struct Batch(Vec<Prepared>);
 
 fn manifest(root: &Root) -> PathBuf {
-    root.path().join("state/central/batch.json")
+    root.path().join("data/central/batch.json")
 }
 
 impl Batch {
@@ -52,7 +52,7 @@ impl Batch {
             files::remove(&manifest(root))?;
         }
         for p in self.0.drain(..) {
-            finish_intent(root, &p.paths, &p.intent, p.journal)?;
+            finish_intent(&p.paths, &p.intent, p.journal)?;
         }
         Ok(())
     }

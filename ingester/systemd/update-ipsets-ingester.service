@@ -1,0 +1,32 @@
+[Unit]
+Description=Update IP sets ingester
+Wants=network-online.target
+Wants=user@SERVICE_UID.service
+After=network-online.target user@SERVICE_UID.service
+ConditionPathExists=/opt/update-ipsets/import.complete
+ConditionPathExists=!/opt/update-ipsets/import.incomplete
+
+[Service]
+Type=exec
+User=update-ipsets
+Group=update-ipsets
+UMask=0077
+WorkingDirectory=/opt/update-ipsets
+EnvironmentFile=/opt/update-ipsets/etc/ingester.env
+Environment=TMPDIR=/opt/update-ipsets/tmp
+ExecStart=/opt/update-ipsets/bin/update-ipsets daemon --config /opt/update-ipsets/etc/config --root /opt/update-ipsets --status-bind off
+Restart=always
+RestartSec=30s
+TimeoutStopSec=6min
+KillMode=mixed
+CPUAccounting=yes
+MemoryAccounting=yes
+IOAccounting=yes
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindReadOnlyPaths=/run/user/SERVICE_UID
+NoNewPrivileges=yes
+ReadWritePaths=/opt/update-ipsets/data /opt/update-ipsets/run /opt/update-ipsets/spool /opt/update-ipsets/tmp
+
+[Install]
+WantedBy=multi-user.target

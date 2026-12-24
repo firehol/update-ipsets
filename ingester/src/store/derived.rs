@@ -208,9 +208,9 @@ pub fn refresh_merges(
                 if let Some(s) = state(root, n)? {
                     let path = root
                         .path()
-                        .join("state/feeds")
+                        .join("data/feeds")
                         .join(n.as_str())
-                        .join("current.ipv4.v4");
+                        .join(s.current_file());
                     obs.usable = ImmutableReader::open(path)
                         .ok()
                         .and_then(|r| r.metadata_json().ok())

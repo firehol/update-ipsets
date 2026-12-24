@@ -24,7 +24,10 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
         let name = feed.as_str();
         let body = input.join("data").join(format!("{name}.source"));
         let previous = store::state(&root, feed)?;
-        let cached = output.join("spool/cache").join(name).join("body");
+        let cached = output
+            .join("data/feeds")
+            .join(name)
+            .join(previous.as_ref().map_or("raw", store::FeedState::raw_file));
         let mut event = serde_json::json!({"feed":name});
         let status = if provider::is_provider(source) {
             "provider"

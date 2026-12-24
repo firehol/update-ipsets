@@ -115,3 +115,9 @@ description: "Install, daemon, admin, and runtime operation guidance for update-
 
 - Before public upstream release, run secret scans, hardcoded-path scans, generated artifact checks, license/notice review, and flattened-history audit (from SOW-0021).
 - Keep docs/source of truth in the repo. Public operator documentation is mirrored from `docs/` into the GitHub Wiki by `.github/workflows/wiki-sync.yml`; do not edit the wiki directly.
+
+### V4 two-service installations
+
+Keep a frozen source and the original installation outside the new root. Never sync a legacy tree into an active root. Run the daemon with --status-bind off and the independent api command with a loopback --bind. Check status timestamps as well as both process states. The reader can serve the last snapshot after writer exit. Use the ingester README for publication and import checks.
+
+Render SERVICE_UID in the writer unit with the dedicated account UID. Verify shared transfers from inside its mount namespace. Check failure, last_known_at and heartbeat on /api/v1/status before interpreting /api/v1/feeds/<name>. Older installations may expose only /status.

@@ -7,19 +7,19 @@ pub fn recover(
     catalog: &crate::catalog::Catalog,
     diagnostics: &mut impl Write,
 ) -> io::Result<()> {
-    recover_reporting(root, catalog, diagnostics, |_| {})
+    recover_reporting(root, catalog, diagnostics, |_, _| {})
 }
 pub(crate) fn recover_reporting(
     root: &mut Root,
     catalog: &crate::catalog::Catalog,
     diagnostics: &mut impl Write,
-    mut rejected: impl FnMut(FeedName),
+    mut rejected: impl FnMut(FeedName, bool),
 ) -> io::Result<()> {
     validate_namespace(catalog)?;
     crate::acquire::recover_artifacts(root)?;
     crate::provider::recover(root)?;
     batch::recover(root, diagnostics)?;
-    let feeds = root.path().join("state/feeds");
+    let feeds = root.path().join("data/feeds");
     if feeds.try_exists()? {
         for feed in names(&feeds)? {
             let apply = feeds.join(feed.as_str()).join("apply");
@@ -28,8 +28,8 @@ pub(crate) fn recover_reporting(
             }
             let paths = Paths::new(root, feed)?;
             if apply.join("rejected.json").try_exists()? {
-                rejection::finish(&paths)?;
-                rejected(feed);
+                let reason = rejection::finish(&paths)?;
+                rejected(feed, rejection::is_html(&reason));
                 crate::log::line(
                     diagnostics,
                     format_args!("{}: rejected input retained", feed.as_str()),
@@ -94,12 +94,12 @@ fn report_replay(
     result: io::Result<FeedState>,
     feed: FeedName,
     diagnostics: &mut impl Write,
-    rejected: &mut impl FnMut(FeedName),
+    rejected: &mut impl FnMut(FeedName, bool),
 ) -> io::Result<()> {
     match result {
         Ok(_) => Ok(()),
         Err(error) if is_rejected(&error) => {
-            rejected(feed);
+            rejected(feed, rejected_html(&error));
             crate::log::line(diagnostics, format_args!("{}: {error}", feed.as_str()));
             Ok(())
         }

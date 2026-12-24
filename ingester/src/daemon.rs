@@ -1,4 +1,5 @@
 //! Single-writer daemon. Only independent ordinary downloads share the root.
+mod diagnostics;
 mod dispatch;
 mod monitor;
 mod schedule;
@@ -10,6 +11,7 @@ use crate::{
     store::{self, files},
 };
 use monitor::Monitor;
+pub use monitor::StatusServer;
 use schedule::{Job, Row, Status};
 use serde::Serialize;
 use std::{
@@ -35,9 +37,14 @@ fn now() -> io::Result<u64> {
 #[derive(Serialize, Default)]
 struct Snapshot {
     phase: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_known_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure: Option<&'static str>,
     updated_at: u64,
     progress_at: u64,
-    address: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    address: Option<SocketAddr>,
     active: Vec<String>,
     feeds: BTreeMap<String, Row>,
     merges: BTreeMap<String, crate::merge::Composition>,
@@ -45,7 +52,33 @@ struct Snapshot {
     oldest_due: Option<u64>,
     overdue_seconds: u64,
 }
+#[derive(serde::Deserialize)]
+struct Earlier {
+    updated_at: u64,
+    last_known_at: Option<u64>,
+    feeds: BTreeMap<String, Row>,
+}
 impl Snapshot {
+    fn recovering(path: &Path, time: u64) -> Self {
+        let mut next = Self {
+            phase: "recovering",
+            progress_at: time,
+            ..Self::default()
+        };
+        // Monitoring history is advisory. Malformed status cannot block recovery.
+        if let Some(old) = std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|m| m.is_file())
+            .and_then(|_| std::fs::File::open(path).ok())
+            .and_then(|file| serde_json::from_reader::<_, Earlier>(io::BufReader::new(file)).ok())
+        {
+            if !old.feeds.is_empty() {
+                next.last_known_at = Some(old.last_known_at.unwrap_or(old.updated_at));
+                next.feeds = old.feeds;
+            }
+        }
+        next
+    }
     fn write(&mut self, path: &Path) -> io::Result<()> {
         self.updated_at = now()?;
         self.oldest_due = self.feeds.values().filter_map(|row| row.next_due).min();
@@ -75,6 +108,9 @@ impl Reporter<'_> {
         };
         s.dropped_logs = self.monitor.dropped();
         s.progress_at = now()?;
+        if phase == "running" && s.last_known_at.take().is_some() {
+            s.feeds.clear();
+        }
         if !jobs.is_empty() {
             s.active.clear();
             for job in jobs {
@@ -109,29 +145,35 @@ impl Reporter<'_> {
     }
 }
 
+/// Only a writer holding the root lock may supersede a previous running state.
+pub fn configuration_failed(root: &Root) -> io::Result<()> {
+    let path = root.path().join("run/status.json");
+    let mut snapshot = Snapshot::recovering(&path, now()?);
+    snapshot.phase = "failed";
+    snapshot.failure = Some("invalid_configuration");
+    snapshot.write(&path)
+}
+
 /// Run under the CLI's exclusive root lock until signalled or storage is uncertain.
 pub fn run(
     root: &mut Root,
     catalog: &Catalog,
-    bind: SocketAddr,
+    bind: Option<SocketAddr>,
     stop: Arc<AtomicBool>,
 ) -> io::Result<()> {
     let path = root.path().join("run/status.json");
-    let mut snapshot = Snapshot {
-        phase: "recovering",
-        progress_at: now()?,
-        ..Snapshot::default()
-    };
+    let mut snapshot = Snapshot::recovering(&path, now()?);
     snapshot.write(&path)?;
     let monitor = match Monitor::start(root, bind) {
         Ok(m) => m,
         Err(e) => {
             snapshot.phase = "failed";
+            snapshot.failure = Some("status_listener");
             snapshot.write(&path)?;
             return Err(e);
         }
     };
-    snapshot.address = monitor.address().to_string();
+    snapshot.address = monitor.address();
     snapshot.write(&path)?;
     let reporter = Reporter {
         path: &path,
@@ -165,6 +207,26 @@ pub fn run(
         result
     });
     let phase = if result.is_ok() { "stopped" } else { "failed" };
+    if let Err(e) = &result {
+        let mut snapshot = reporter
+            .snapshot
+            .lock()
+            .map_err(|_| io::Error::other("status unavailable"))?;
+        let code = if crate::acquire::manager_failure(e) {
+            "artifact_manager_unavailable"
+        } else if snapshot.phase == "recovering" {
+            "recovery_failed"
+        } else {
+            "update_failed"
+        };
+        snapshot.failure = Some(code);
+        if !snapshot.feeds.is_empty() {
+            let at = snapshot.progress_at;
+            snapshot.last_known_at.get_or_insert(at);
+        }
+        snapshot.active.clear();
+        reporter.monitor.event(code, None, now()?);
+    }
     reporter.monitor.event(phase, None, now()?);
     reporter.report(phase, &[])?;
     result
@@ -209,17 +271,26 @@ fn compose(
     Ok(report.retry.then_some(time + 1))
 }
 fn serve(root: &mut Root, catalog: &Catalog, reporter: &Reporter) -> io::Result<()> {
-    let mut rejected = std::collections::BTreeSet::new();
+    let mut rejected = BTreeMap::new();
     let started = now()?;
-    store::recover_reporting(root, catalog, &mut io::sink(), |name| {
+    store::recover_reporting(root, catalog, &mut io::sink(), |name, html| {
         reporter
             .monitor
             .event("input_rejected", Some(name.as_str()), started);
-        rejected.insert(name);
+        rejected.insert(
+            name,
+            if html {
+                diagnostics::Failure::UnexpectedHtml
+            } else {
+                diagnostics::Failure::InputRejected
+            },
+        );
     })?;
     let mut jobs = schedule::load_recovered(root, catalog, now()?, &rejected)?;
+    if catalog.merges.is_empty() {
+        reporter.report("running", &jobs)?;
+    }
     let mut retry = compose(root, catalog, &jobs, reporter)?;
-    reporter.report("running", &jobs)?;
     reporter.monitor.event("running", None, now()?);
     while !reporter.stop.load(Relaxed) {
         let time = now()?;

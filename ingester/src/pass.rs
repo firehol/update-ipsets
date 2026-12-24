@@ -53,7 +53,10 @@ pub fn run(
                 }
                 Err(error) => {
                     needs_recovery = error.requires_recovery();
-                    if matches!(error, provider::Error::Unavailable) {
+                    if matches!(
+                        error,
+                        provider::Error::Unavailable | provider::Error::Acquisition(_)
+                    ) {
                         summary.unavailable += 1;
                         status = "unavailable: provider acquisition";
                     } else {

@@ -272,7 +272,7 @@ Project SOW status: initialized
 - `cargo test --locked --offline` validates the ingester; no Go daemon/service changes are needed.
 - Runtime configuration and historical data must remain outside checker inputs.
 
-- Ingester fetch/accept library uses a retained root lock and streams HTTP bodies into a durable inbox pair. CLI supports check-catalog, ingest-once, catalog-pass, daemon and recover. Never pass a legacy history/deployment root to the Root API; recovery owns pending inboxes and journals.
+- Ingester fetch/accept library uses a retained root lock and streams HTTP bodies into a durable inbox pair. CLI supports check-catalog, ingest-once, catalog-pass, import-history, daemon, api and recover. Never pass a legacy history/deployment root to the Root API; recovery owns pending inboxes and journals.
 
 - Run subprocess-crash tests sequentially with other Cargo builds: rebuilding the same target can replace the executable while the running harness tries to respawn it. Native tests use a short task-private TMPDIR because SDK socket paths have platform length limits.
 
@@ -286,8 +286,12 @@ Project SOW status: initialized
   runtime deadline active after the main process exits. Never clean unknown staging
   or stop units whose transient identity/description does not match the journal.
 
-- The Rust daemon uses a private root, a static catalog, loopback GET /status
-  and run/status.json. Preserve state/schedule, request bindings and artifact
+- The Rust daemon uses a private root, a static catalog, loopback GET /status and /api/v1/{status,feeds,feeds/<name>}
+  and run/status.json. Preserve per-job schedule.json, request bindings and artifact
   markers during recovery. Use private loopback fixtures, never a deployment root.
   The signed provider checkpoint uses schema 1. Only a journaled schema 2
   predecessor qualifies for automatic retirement.
+
+### V4 service boundaries
+
+- Use the ingester README and SOW-0136 for the two-service layout. Never run the legacy installer over an ingester root. The API reads published files without opening the writer lock. Check the descriptor before drawing conclusions from missing, alternate or partially appended files.

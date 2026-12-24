@@ -480,3 +480,9 @@ When changing rejection handling, test an interrupted running schedule with
 a pending invalid input. Verify the warning, failure count and original
 weekly anchor after recovery and a second restart. Include CSV with a
 multiline comment followed by a split HTML doctype.
+
+### V4 publication and API
+
+Run the store crash matrix and daemon integration tests on private roots. Check passive reads before recovery, pinned handles across two replacements, partial CSV visibility, damaged ledger rejection, and API operation while the writer owns the lock and after it exits. Treat schedule-only directories as unpublished. Verify legacy source hashes separately from normalized ledger hashes.
+
+Exercise /status and /api/v1/status, list and individual feeds, missing snapshots, invalid paths, HTTP status, timeout, HTML rejection across recovery, missing shared settings and two failed starts. Check original observation time, redaction and measured stage durations. Use private fixtures.

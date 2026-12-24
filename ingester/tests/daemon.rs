@@ -104,7 +104,7 @@ impl Fixture {
     }
 
     fn history(&self, name: &str) -> String {
-        fs::read_to_string(self.0.join(format!("root/state/feeds/{name}/history.csv"))).unwrap()
+        fs::read_to_string(self.0.join(format!("root/data/feeds/{name}/history.csv"))).unwrap()
     }
 }
 impl Drop for Fixture {
@@ -168,12 +168,17 @@ fn bounded(stream: TcpStream) -> TcpStream {
 }
 
 fn probe(status: &Value) -> Value {
+    probe_route(status, "/status")
+}
+fn probe_route(status: &Value, path: &str) -> Value {
     let address: SocketAddr = status["address"].as_str().unwrap().parse().unwrap();
     assert!(address.ip().is_loopback());
     let mut stream = bounded(TcpStream::connect_timeout(&address, IO).unwrap());
-    stream
-        .write_all(b"GET /status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-        .unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
     let mut response = String::new();
     stream
         .take(1024 * 1024)
@@ -291,6 +296,21 @@ fn failed_fetch_is_isolated_and_restart_preserves_deadlines_until_configuration_
     let live = probe(&status);
     let feeds = &live["feeds"];
     assert_eq!(feeds["local"].get("next_due"), Some(&Value::Null));
+    assert_eq!(
+        feeds["remote"]["error"],
+        serde_json::json!({"code":"http","status":503})
+    );
+    for field in [
+        "attempt_us",
+        "processing_us",
+        "acquisition_us",
+        "windows_us",
+        "batch_publish_us",
+    ] {
+        assert!(feeds["local"]["timings"][field].is_u64(), "{field}");
+    }
+    assert!(feeds["remote"]["timings"]["acquisition_us"].is_u64());
+    assert!(feeds["remote"]["timings"].get("processing_us").is_none());
     let remote = &feeds["remote"];
     assert!(matches!(
         remote["status"].as_str(),
@@ -322,7 +342,14 @@ fn failed_fetch_is_isolated_and_restart_preserves_deadlines_until_configuration_
     daemon.signal("-TERM");
     let stopped = daemon.stop(&f);
     for name in ["local", "remote"] {
-        for field in ["last_attempt", "last_success", "failures", "next_due"] {
+        for field in [
+            "last_attempt",
+            "last_success",
+            "failures",
+            "next_due",
+            "error",
+            "timings",
+        ] {
             assert_eq!(
                 stopped["feeds"][name][field], feeds[name][field],
                 "{name}.{field}"
@@ -451,7 +478,7 @@ fn one_shot_replacement_invalidates_static_success() {
     daemon.signal("-TERM");
     daemon.stop(&f);
     assert_eq!(
-        fs::read(f.0.join("root/spool/cache/local/body")).unwrap(),
+        fs::read(f.0.join("root/data/feeds/local/raw")).unwrap(),
         b"192.0.2.1\n"
     );
     assert_eq!(f.history("local").lines().count(), 4);
@@ -523,7 +550,7 @@ artifacts:
     assert_eq!(status["feeds"]["mapping"]["status"], "applied");
     assert!(f
         .0
-        .join("root/state/providers/mapping/current.json")
+        .join("root/data/providers/mapping/current.json")
         .exists());
     for name in ["first", "second"] {
         let row = &status["feeds"][name];
@@ -546,11 +573,12 @@ fn invalid_bind_schedule_and_missing_frequency_cannot_dispatch() {
     assert!(!f.start().exit().success());
     assert_eq!(f.status()["phase"], "failed");
     f.configure("  sample: {ipv: ipv4, frequency: 1, static: [192.0.2.1]}");
-    let file = f.0.join("root/state/schedule/feeds/sample.json");
+    let file = f.0.join("root/data/feeds/sample/schedule.json");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
     fs::write(&file, b"{").unwrap();
     assert!(!f.start().exit().success());
     assert_eq!(fs::read(file).unwrap(), b"{");
-    assert!(!f.0.join("root/state/feeds/sample/feed.json").exists());
+    assert!(!f.0.join("root/data/feeds/sample/metadata.json").exists());
 }
 
 #[test]
@@ -565,7 +593,7 @@ fn conditional_restart_refreshes_deadline_without_another_history_row() {
     daemon.signal("-TERM");
     daemon.stop(&f);
     let history = f.history("sample");
-    let file = f.0.join("root/state/schedule/feeds/sample.json");
+    let file = f.0.join("root/data/feeds/sample/schedule.json");
     let mut state: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
     state["row"]["next_due"] = 0.into();
     state["row"]["failures"] = 3.into();
@@ -637,7 +665,7 @@ fn larger_publication_batch_stops_after_admitted_downloads() {
     daemon.stop(&f);
     servers[4].assert_idle();
     let mut reader = iprange_livedb::LiveReader::open(
-        f.0.join("root/state/central/ipv4.v4"),
+        f.0.join("root/data/central/ipv4.v4"),
         &iprange_livedb::CancellationToken::new(),
     )
     .unwrap();
@@ -668,7 +696,7 @@ fn publication_crosses_acquisition_waves_and_flushes_the_remainder() {
     }
     let fifth = servers[4].request();
     let last = servers[5].request();
-    let central = f.0.join("root/state/central/ipv4.v4");
+    let central = f.0.join("root/data/central/ipv4.v4");
     assert!(!central.exists());
     reply(fifth, "200 OK", "192.0.2.2\n");
     daemon.observe(&f, |s| s["feeds"]["peer4"]["status"] == "applied");
@@ -707,6 +735,7 @@ fn wrong_document_emits_a_bounded_warning_and_retries() {
     let status = daemon.observe(&f, |s| s["feeds"]["remote"]["status"] == "failed");
     let row = &status["feeds"]["remote"];
     assert_eq!(row["failures"], 1);
+    assert_eq!(row["error"]["code"], "unexpected_html");
     assert!(row["next_due"].as_u64().unwrap() > row["last_attempt"].as_u64().unwrap());
     daemon.signal("-TERM");
     daemon.stop(&f);
@@ -732,7 +761,7 @@ fn recovered_rejection_keeps_the_weekly_deadline_across_restarts() {
     daemon.observe(&f, |s| s["feeds"]["remote"]["failures"] == 1);
     daemon.signal("-TERM");
     daemon.stop(&f);
-    let schedule = f.0.join("root/state/schedule/feeds/remote.json");
+    let schedule = f.0.join("root/data/feeds/remote/schedule.json");
     let mut record: Value = serde_json::from_slice(&fs::read(&schedule).unwrap()).unwrap();
     let attempt = record["row"]["last_attempt"].as_u64().unwrap();
     record["row"]["status"] = "running".into();
@@ -759,6 +788,7 @@ fn recovered_rejection_keeps_the_weekly_deadline_across_restarts() {
         let row = &status["feeds"]["remote"];
         assert_eq!(row["failures"], 2);
         assert_eq!(row["next_due"], attempt + 604800);
+        assert_eq!(row["error"]["code"], "unexpected_html");
         assert_eq!(row["status"], "failed");
         daemon.signal("-TERM");
         daemon.stop(&f);
@@ -773,4 +803,103 @@ fn recovered_rejection_keeps_the_weekly_deadline_across_restarts() {
             .count(),
         1
     );
+}
+
+#[test]
+fn separate_api_follows_writer_without_taking_its_lock() {
+    use std::io::BufRead;
+    let f = Fixture::new("  sample: {ipv: ipv4, frequency: 0, static: [192.0.2.1]}");
+    let mut api = Daemon(
+        Command::new(env!("CARGO_BIN_EXE_update-ipsets-ingester"))
+            .args(["api", "--root"])
+            .arg(f.0.join("root"))
+            .args(["--bind", "127.0.0.1:0"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut address = String::new();
+    std::io::BufReader::new(api.0.stdout.take().unwrap())
+        .read_line(&mut address)
+        .unwrap();
+    assert!(!f.0.join("root/run/ingester.lock").exists());
+    let endpoint = serde_json::json!({"address":address.trim()});
+    let mut writer = Daemon(
+        f.command()
+            .args(["--status-bind", "off"])
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let live = writer.observe(&f, |s| s["feeds"]["sample"]["status"] == "applied");
+    assert!(live.get("address").is_none());
+    assert_eq!(probe(&endpoint)["feeds"]["sample"]["status"], "applied");
+    for path in ["/api/v1/status", "/api/v1/feeds"] {
+        assert_eq!(probe_route(&endpoint, path)["feeds"], live["feeds"]);
+    }
+    let one = probe_route(&endpoint, "/api/v1/feeds/sample");
+    assert_eq!(one["feed"], live["feeds"]["sample"]);
+    assert!(one["feed"]["timings"]["attempt_us"].is_u64());
+    writer.signal("-TERM");
+    writer.stop(&f);
+    assert_eq!(probe(&endpoint)["phase"], "stopped");
+    api.signal("-TERM");
+    assert!(api.exit().success());
+}
+
+#[test]
+fn failed_recovery_preserves_original_snapshot_age_across_retries() {
+    let f = Fixture::new("  sample: {ipv: ipv4, frequency: 0, static: [192.0.2.1]}");
+    let mut writer = f.start();
+    writer.observe(&f, |s| s["feeds"]["sample"]["status"] == "applied");
+    writer.signal("-TERM");
+    let previous = writer.stop(&f);
+    let parent = f.0.join("root/spool/artifacts/sample");
+    fs::create_dir_all(&parent).unwrap();
+    fs::write(
+        parent.join("transfer.json"),
+        br#"{"id":"0123456789abcdef0123456789abcdef"}"#,
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let result = f
+            .command()
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                "unix:path=/nonexistent/test-bus",
+            )
+            .env("XDG_RUNTIME_DIR", f.0.join("missing"))
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        let status = f.status();
+        assert_eq!(status["phase"], "failed");
+        assert_eq!(status["failure"], "artifact_manager_unavailable");
+        assert_eq!(status["last_known_at"], previous["updated_at"]);
+        assert_eq!(status["feeds"], previous["feeds"]);
+        assert_eq!(status["active"], serde_json::json!([]));
+        assert!(parent.join("transfer.json").exists());
+        assert!(!String::from_utf8_lossy(&result.stderr).contains(SENTINEL));
+    }
+}
+
+#[test]
+fn invalid_configuration_replaces_stale_running_status() {
+    let f = Fixture::new("  sample: {ipv: ipv4, frequency: 0, static: [192.0.2.1]}");
+    let mut writer = f.start();
+    let previous = writer.observe(&f, |s| s["feeds"]["sample"]["status"] == "applied");
+    writer.signal("-TERM");
+    writer.stop(&f);
+    fs::write(
+        f.0.join("root/run/status.json"),
+        serde_json::to_vec(&previous).unwrap(),
+    )
+    .unwrap();
+    f.configure("  sample: [");
+    assert!(!f.command().output().unwrap().status.success());
+    let status = f.status();
+    assert_eq!(status["failure"], "invalid_configuration");
+    assert_eq!(status["phase"], "failed");
+    assert_eq!(status["last_known_at"], previous["updated_at"]);
+    assert_eq!(status["feeds"], previous["feeds"]);
 }

@@ -1,5 +1,7 @@
 use super::{
+    diagnostics::{micros, Failure},
     now,
+    schedule::Row,
     schedule::{Job, ResultKind as Kind},
     Monitor, Reporter,
 };
@@ -11,28 +13,40 @@ use crate::{
     provider, store,
 };
 use iprange_livedb::FeedName;
-use std::{io, thread};
+use std::{io, thread, time::Instant};
 
 fn settle(
     root: &Root,
     name: FeedName,
     source: &Source,
     result: Result<Outcome, acquire::Error>,
+    row: &mut Row,
 ) -> io::Result<Kind> {
     match result {
         Ok(Outcome::Unchanged) => Ok(Kind::Unchanged),
         Ok(Outcome::ClockDeferred { previous_stamp }) => Ok(Kind::Deferred(previous_stamp)),
         Ok(Outcome::Accepted { .. }) => {
-            match store::apply_serial(root, name, source, &mut io::sink()) {
+            let start = Instant::now();
+            let applied = store::apply_serial(root, name, source, &mut io::sink());
+            row.timings.get_or_insert_default().processing_us = Some(micros(start));
+            match applied {
                 Ok(_) => {
+                    let start = Instant::now();
                     store::windows_serial(root, name, &mut io::sink())?;
+                    row.timings.get_or_insert_default().windows_us = Some(micros(start));
                     Ok(Kind::Applied)
                 }
-                Err(e) if store::is_rejected(&e) => Ok(Kind::Rejected),
+                Err(e) if store::is_rejected(&e) => {
+                    row.error = Some(rejection(&e));
+                    Ok(Kind::Rejected)
+                }
                 Err(e) => Err(e),
             }
         }
         Err(e) => {
+            if let acquire::Error::Artifact(err) = e {
+                return Err(err);
+            }
             if e.requires_recovery()
                 || root
                     .path()
@@ -42,20 +56,35 @@ fn settle(
             {
                 return Err(io::Error::other("acquisition requires recovery"));
             }
+            row.error = Some(Failure::from(&e));
             Ok(Kind::Unavailable)
         }
     }
 }
 
-fn artifact(root: &mut Root, catalog: &Catalog, job: &Job) -> io::Result<Vec<(FeedName, Kind)>> {
+fn rejection(error: &io::Error) -> Failure {
+    if store::rejected_html(error) {
+        Failure::UnexpectedHtml
+    } else {
+        Failure::InputRejected
+    }
+}
+
+fn artifact(
+    root: &mut Root,
+    catalog: &Catalog,
+    job: &mut Job,
+) -> io::Result<Vec<(FeedName, Kind)>> {
     let mut session = Session::scheduled(root, job.name, &catalog.artifacts[&job.name])?;
     let mut results = Vec::new();
-    for &name in &job.children {
+    for index in 0..job.children.len() {
+        let name = job.children[index];
         let source = &catalog.sources[&name];
         let kind = if store::validate_source(source).is_err() {
             Kind::Failed
         } else {
             let state = store::state(root, name)?;
+            let start = Instant::now();
             let result = session.fetch(
                 root,
                 catalog,
@@ -63,7 +92,9 @@ fn artifact(root: &mut Root, catalog: &Catalog, job: &Job) -> io::Result<Vec<(Fe
                 source,
                 state.as_ref().map(|s| &s.receipt),
             );
-            settle(root, name, source, result)?
+            let row = job.row_mut(name);
+            row.timings.get_or_insert_default().acquisition_us = Some(micros(start));
+            settle(root, name, source, result, row)?
         };
         results.push((name, kind));
     }
@@ -72,13 +103,23 @@ fn artifact(root: &mut Root, catalog: &Catalog, job: &Job) -> io::Result<Vec<(Fe
     }
     Ok(results)
 }
-fn mapping(root: &mut Root, name: FeedName, source: &Source) -> io::Result<Kind> {
+fn mapping(root: &mut Root, name: FeedName, source: &Source, row: &mut Row) -> io::Result<Kind> {
     match provider::ingest(root, name, source) {
         Ok(provider::Outcome::Applied(_)) => Ok(Kind::Applied),
         Ok(provider::Outcome::Unchanged(_)) => Ok(Kind::Unchanged),
         Ok(provider::Outcome::ClockDeferred(stamp)) => Ok(Kind::Deferred(stamp)),
-        Err(provider::Error::Rejected(_)) => Ok(Kind::Failed),
-        Err(provider::Error::Unavailable) => Ok(Kind::Unavailable),
+        Err(provider::Error::Rejected(_)) => {
+            row.error = Some(Failure::ProviderRejected);
+            Ok(Kind::Failed)
+        }
+        Err(provider::Error::Unavailable) => {
+            row.error = Some(Failure::ProviderUnavailable);
+            Ok(Kind::Unavailable)
+        }
+        Err(provider::Error::Acquisition(error)) => {
+            row.error = Some(Failure::from(&error));
+            Ok(Kind::Unavailable)
+        }
         Err(provider::Error::Recovery(e)) => Err(e),
     }
 }
@@ -124,7 +165,8 @@ pub(super) fn run(
         return complete(root, catalog, first, &results, monitor);
     }
     if first.provider {
-        let result = mapping(root, first.name, &catalog.sources[&first.name])?;
+        let name = first.name;
+        let result = mapping(root, name, &catalog.sources[&name], first.row_mut(name))?;
         return complete(root, catalog, first, &[(first.name, result)], monitor);
     }
     let shared = &*root;
@@ -145,6 +187,7 @@ pub(super) fn run(
                 let prior = store::state(shared, name)?;
                 let sender = sender.clone();
                 thread::Builder::new().spawn_scoped(scope, move || {
+                    let start = Instant::now();
                     let result = store::validate_source(source).ok().map(|_| {
                         acquire::fetch_scheduled(
                             shared,
@@ -153,13 +196,13 @@ pub(super) fn run(
                             prior.as_ref().map(|s| &s.receipt),
                         )
                     });
-                    let _ = sender.send((index, result));
+                    let _ = sender.send((index, result, micros(start)));
                 })?;
             }
             drop(sender);
             // Keep publication serialized without waiting for the slowest peer.
             for remaining in (start..end).rev() {
-                let (index, download) = receiver
+                let (index, download, acquisition_us) = receiver
                     .recv()
                     .map_err(|_| io::Error::other("acquisition worker failed"))?;
                 let name = batch[index].name;
@@ -168,9 +211,16 @@ pub(super) fn run(
                 if let Some(Err(e)) = &download {
                     eprintln!("acquisition {} {}", name.as_str(), e);
                 }
+                let row = batch[index].row_mut(name);
+                if download.is_some() {
+                    row.timings.get_or_insert_default().acquisition_us = Some(acquisition_us);
+                }
                 let result = match download {
                     Some(Ok(Outcome::Accepted { .. })) => {
-                        match pending.stage(shared, name, source) {
+                        let start = Instant::now();
+                        let staged = pending.stage(shared, name, source);
+                        row.timings.get_or_insert_default().processing_us = Some(micros(start));
+                        match staged {
                             Ok(()) => {
                                 indices.push(index);
                                 if pending.len() >= catalog.health.commit_batch_size {
@@ -185,11 +235,14 @@ pub(super) fn run(
                                 }
                                 None
                             }
-                            Err(e) if store::is_rejected(&e) => Some(Kind::Rejected),
+                            Err(e) if store::is_rejected(&e) => {
+                                row.error = Some(rejection(&e));
+                                Some(Kind::Rejected)
+                            }
                             Err(e) => return Err(e),
                         }
                     }
-                    Some(result) => Some(settle(shared, name, source, result)?),
+                    Some(result) => Some(settle(shared, name, source, result, row)?),
                     None => Some(Kind::Failed),
                 };
                 if let Some(result) = result {
@@ -223,11 +276,17 @@ fn flush(
     if indices.is_empty() {
         return Ok(());
     }
+    let start = Instant::now();
     pending.publish(root)?;
+    let publish_us = micros(start);
     for index in indices.drain(..) {
         let job = &mut jobs[index];
         let name = job.name;
+        let start = Instant::now();
         store::windows_serial(root, name, &mut io::sink())?;
+        let timing = job.row_mut(name).timings.get_or_insert_default();
+        timing.batch_publish_us = Some(publish_us);
+        timing.windows_us = Some(micros(start));
         complete(root, catalog, job, &[(name, Kind::Applied)], monitor)?;
     }
     Ok(())

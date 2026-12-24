@@ -15,6 +15,13 @@ pub struct Root {
 impl Root {
     /// The supplied root must already exist. Does not remove old staging.
     pub fn open(path: &Path) -> io::Result<Self> {
+        for legacy in ["state", "lib", "data/.cache.json"] {
+            if path.join(legacy).try_exists()? {
+                return Err(io::Error::other(
+                    "legacy root requires a fresh history import",
+                ));
+            }
+        }
         if path.join("import.incomplete").try_exists()? {
             return Err(io::Error::other("incomplete history import"));
         }

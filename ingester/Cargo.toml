@@ -17,9 +17,9 @@ sha2 = "=0.11.3"
 serde_json = "=1.0.157"
 regex = "=1.13.2"
 csv = "=1.4.0"
-zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2"] }
+zip = { version = "=9.10.1", default-features = false, features = ["deflate-flate2"] }
 flate2 = "=1.1.11"
-maxminddb = { version = "=0.34.0", features = ["mmap"] }
+maxminddb = { version = "=0.34.1", features = ["mmap"] }
 tar = "=0.4.47"
 signal-hook = { version = "=0.4.6", default-features = false }
 

@@ -142,7 +142,6 @@ pub(super) fn ledgers(
                 path: dest,
                 length,
                 digest: digest.clone(),
-                raw: false,
             })
             .map_err(|_| bad())?;
         a.source.insert(key, source);

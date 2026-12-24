@@ -265,7 +265,7 @@ fn malformed_document_is_quarantined_without_blocking_other_feeds() {
     );
     assert!(output.contains("b_good: applied"));
     assert!(!root.join("spool/inbox/a_invalid").exists());
-    let quarantine = root.join("state/feeds/a_invalid/quarantine");
+    let quarantine = root.join("data/feeds/a_invalid/quarantine");
     let records: Vec<_> = fs::read_dir(&quarantine).unwrap().collect();
     assert_eq!(records.len(), 1);
     assert_eq!(
@@ -273,7 +273,7 @@ fn malformed_document_is_quarantined_without_blocking_other_feeds() {
         b"not-json\n"
     );
     assert!(run("recover").status.success());
-    assert!(root.join("state/feeds/b_good/feed.json").exists());
+    assert!(root.join("data/feeds/b_good/metadata.json").exists());
     assert!(!run("catalog-pass").status.success());
     assert_eq!(fs::read_dir(quarantine).unwrap().count(), 1);
 }
@@ -299,7 +299,7 @@ fn json_depth_rejection_is_explicit_and_remains_visible_when_deduplicated() {
             .unwrap()
             .contains("JSON nesting exceeds 127 containers"));
     }
-    let records: Vec<_> = fs::read_dir(root.join("state/feeds/depth/quarantine"))
+    let records: Vec<_> = fs::read_dir(root.join("data/feeds/depth/quarantine"))
         .unwrap()
         .collect();
     assert_eq!(records.len(), 1);
@@ -337,7 +337,7 @@ fn acquisition_storage_failure_stops_later_feed_before_inbox_publication() {
     assert_eq!(summary.applied, 0);
     assert!(!root.path().join("spool/inbox/a").exists());
     assert!(!root.path().join("spool/inbox/z").exists());
-    assert!(!root.path().join("state/feeds/z/feed.json").exists());
+    assert!(!root.path().join("data/feeds/z/metadata.json").exists());
 }
 
 #[test]

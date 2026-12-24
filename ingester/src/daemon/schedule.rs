@@ -3,6 +3,7 @@
 mod archive;
 #[path = "schedule_legacy.rs"]
 mod legacy;
+use super::diagnostics::{micros, Failure, Timings};
 use crate::{
     acquire::Session,
     catalog::Catalog,
@@ -15,11 +16,7 @@ use iprange_livedb::FeedName;
 pub(crate) use legacy::seed_failures;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    io,
-    path::PathBuf,
-};
+use std::{collections::BTreeMap, io, path::PathBuf};
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -36,6 +33,10 @@ pub(super) enum Status {
 #[derive(Serialize, Deserialize, Default, Debug, Clone)]
 pub(super) struct Row {
     pub status: Status,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<Failure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timings: Option<Timings>,
     #[serde(default)]
     pub failure_since: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -108,11 +109,26 @@ impl ResultKind {
 }
 impl Row {
     fn begin(&mut self, time: u64) {
+        self.error = None;
+        self.timings = Some(Timings {
+            start: Some(std::time::Instant::now()),
+            ..Timings::default()
+        });
         self.last_attempt = Some(time);
         self.status = Status::Running;
     }
     fn finish(&mut self, outcome: ResultKind, frequency: u64, time: u64) {
         use ResultKind::*;
+        if let Some(t) = &mut self.timings {
+            t.attempt_us = t.start.take().map(micros);
+        }
+        self.error = match outcome {
+            Applied | Unchanged => None,
+            Deferred(previous_stamp) => Some(Failure::ClockDeferred { previous_stamp }),
+            Rejected => self.error.or(Some(Failure::InputRejected)),
+            Failed => self.error.or(Some(Failure::InvalidSource)),
+            Unavailable => self.error,
+        };
         self.status = match outcome {
             Applied | Unchanged => {
                 self.failure_since = None;
@@ -145,6 +161,12 @@ impl Row {
     }
 }
 impl Job {
+    pub(super) fn row_mut(&mut self, name: FeedName) -> &mut Row {
+        self.record
+            .children
+            .get_mut(name.as_str())
+            .unwrap_or(&mut self.record.row)
+    }
     pub fn due(&self) -> Option<u64> {
         self.record.row.next_due
     }
@@ -217,7 +239,15 @@ impl Job {
         }
         self.record.selected = self.selected(root)?;
         self.record.ordinary_due = None;
-        self.record.row.finish(overall, self.frequency, time);
+        let outcome = if self.children.is_empty() {
+            results
+                .first()
+                .ok_or_else(|| io::Error::other("missing attempt result"))?
+                .1
+        } else {
+            overall
+        };
+        self.record.row.finish(outcome, self.frequency, time);
         self.archive_deadline(root, catalog, time)?;
         for row in self.record.children.values_mut() {
             row.next_due = self.record.row.next_due;
@@ -229,7 +259,7 @@ impl Job {
         root: &Root,
         catalog: &Catalog,
         now: u64,
-        rejected: bool,
+        rejected: Option<Failure>,
     ) -> io::Result<()> {
         if !self.path.try_exists()? {
             return Ok(());
@@ -251,11 +281,18 @@ impl Job {
         }
         self.record = old;
         if self.record.row.status == Status::Running {
-            if rejected
+            self.record.row.timings = None;
+            self.record.row.error = None;
+            for child in self.record.children.values_mut() {
+                child.timings = None;
+                child.error = None;
+            }
+            if rejected.is_some()
                 && self.children.is_empty()
                 && !self.provider
                 && current == self.record.selected
             {
+                self.record.row.error = rejected;
                 return self.finish(root, catalog, &[(self.name, ResultKind::Rejected)], now);
             }
             // Recovery may have committed the inbox before this attempt was settled.
@@ -278,16 +315,17 @@ impl Job {
     }
 }
 pub(super) fn load(root: &Root, catalog: &Catalog, now: u64) -> io::Result<Vec<Job>> {
-    load_recovered(root, catalog, now, &BTreeSet::new())
+    load_recovered(root, catalog, now, &BTreeMap::new())
 }
 pub(super) fn load_recovered(
     root: &Root,
     catalog: &Catalog,
     now: u64,
-    rejected: &BTreeSet<FeedName>,
+    rejected: &BTreeMap<FeedName, Failure>,
 ) -> io::Result<Vec<Job>> {
-    let base = files::dir(&files::dir(root.path(), "state")?, "schedule")?;
+    let base = files::dir(root.path(), "data")?;
     let feeds = files::dir(&base, "feeds")?;
+    let providers = files::dir(&base, "providers")?;
     let artifacts = files::dir(&base, "artifacts")?;
     let mut groups = BTreeMap::<_, Vec<_>>::new();
     for (&name, source) in &catalog.sources {
@@ -351,11 +389,12 @@ pub(super) fn load_recovered(
             children,
             provider: is_provider,
             frequency,
-            path: dir.join(format!("{}.json", name.as_str())),
+            path: files::dir(if is_provider { &providers } else { dir }, name.as_str())?
+                .join("schedule.json"),
             record,
             archive_transition: None,
         };
-        job.restore(root, catalog, now, rejected.contains(&name))?;
+        job.restore(root, catalog, now, rejected.get(&name).copied())?;
         job.refresh_archive(root, catalog, now)?;
         jobs.push(job);
     }

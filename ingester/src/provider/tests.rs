@@ -84,8 +84,8 @@ fn dual_family_import_preserves_tuple_dictionary_and_never_enters_threat_state()
         metadata.labels[id as usize],
         Label::Asn(64513, "Other".into())
     );
-    assert!(!f.0.join("state/feeds").exists());
-    assert!(!f.0.join("state/providers/test/apply/intent.json").exists());
+    assert!(!f.0.join("data/feeds").exists());
+    assert!(!f.0.join("data/providers/test/apply/intent.json").exists());
     recover(&mut root).unwrap();
     recover(&mut root).unwrap();
 }
@@ -128,14 +128,14 @@ fn malformed_provider_is_quarantined_and_recovery_is_repeatable() {
     assert!(matches!(error, Error::Rejected(_)), "{error:?}");
     assert!(current(&root, name).unwrap().is_none());
     assert_eq!(
-        fs::read_dir(f.0.join("state/providers/test/quarantine"))
+        fs::read_dir(f.0.join("data/providers/test/quarantine"))
             .unwrap()
             .count(),
         1
     );
     recover(&mut root).unwrap();
     recover(&mut root).unwrap();
-    assert!(!f.0.join("state/providers/test/apply/intent.json").exists());
+    assert!(!f.0.join("data/providers/test/apply/intent.json").exists());
 }
 pub(super) fn zip_fixture(path: &std::path::Path, members: &[(&str, &str)]) {
     // Hand-built stored ZIP allows duplicate names rejected by the writer API.
@@ -481,7 +481,7 @@ fn provider_crash_replay_publishes_whole_generation() {
         assert_eq!(reader.manifest.stamp, 101, "{point}");
         bundle::verify(&root, name, &reader.manifest).unwrap();
         assert_eq!(
-            fs::read_dir(f.0.join("state/providers/test/generations"))
+            fs::read_dir(f.0.join("data/providers/test/generations"))
                 .unwrap()
                 .count(),
             1,
@@ -588,7 +588,7 @@ fn stale_intent_cannot_roll_back_a_newer_generation() {
     let new = publish::publish(&mut root, name, "asn", inputs, &paths, 101).unwrap();
     recovery::finish(&root, name).unwrap();
     crate::store::files::json(
-        &f.0.join("state/providers/test/apply/intent.json"),
+        &f.0.join("data/providers/test/apply/intent.json"),
         &publish::Intent {
             manifest: old,
             previous: None,
@@ -609,11 +609,13 @@ fn missing_credentials_record_failed_attempt_and_preserve_generation() {
         "https://example.invalid/${PROVIDER_TEST_UNSET_CREDENTIAL_183917}".into();
     assert!(matches!(
         ingest(&mut root, name, &source),
-        Err(Error::Unavailable)
+        Err(Error::Acquisition(
+            crate::acquire::Error::MissingEnvironment
+        ))
     ));
     assert_eq!(current(&root, name).unwrap(), Some(old));
     let status: serde_json::Value =
-        crate::store::files::read_json(&f.0.join("state/providers/test/attempt.json")).unwrap();
+        crate::store::files::read_json(&f.0.join("data/providers/test/attempt.json")).unwrap();
     assert_eq!(status["status"], "unavailable");
 }
 #[test]
